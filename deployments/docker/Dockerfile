@@ -63,11 +63,8 @@ COPY agents/text/aegra/libs/aegra-api/alembic.ini ./alembic.ini
 COPY agents/text/aegra/libs/aegra-api/alembic/ ./alembic/
 COPY agents/text/aegra/aegra.json ./aegra.json
 
-# Copy your custom graphs to src/ (contains text_agent/, askz_agent/, etc. — no conflict with aegra_api/)
+# Copy your custom graphs to src/ (contains deep_agent/ — no conflict with aegra_api/)
 COPY agents/text/src/ ./src/
-
-# Create writable cache directories for non-root user
-RUN mkdir -p /tmp/composio-cache && chown -R app:app /tmp/composio-cache
 
 EXPOSE 8000 8001
 

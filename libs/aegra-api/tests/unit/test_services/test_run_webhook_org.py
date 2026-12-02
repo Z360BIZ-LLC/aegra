@@ -24,7 +24,7 @@ from aegra_api.services.run_executor import _send_run_webhook
 
 def _job(*, config: dict | None = None, run_metadata: dict | None = None) -> RunJob:
     return RunJob(
-        identity=RunIdentity(run_id="run-1", thread_id="thread-1", graph_id="slow_agent"),
+        identity=RunIdentity(run_id="run-1", thread_id="thread-1", graph_id="deep_agent"),
         user=User(identity="org:267"),
         execution=RunExecution(input_data={}, config=config or {}, context={}),
         behavior=RunBehavior(webhook_url="https://staging.z360.biz/webhooks/ai/267/run"),
