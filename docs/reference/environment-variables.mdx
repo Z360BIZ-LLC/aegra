@@ -212,6 +212,12 @@ AEGRA_THREAD_TTL='{"strategy": "keep_latest", "default_ttl": 1440, "sweep_interv
 `AEGRA_THREAD_TTL` takes precedence. When set, the `checkpointer.ttl` block in `aegra.json` is ignored entirely and unset fields fall back to their defaults. See the [configuration reference](/reference/configuration#checkpointer) for field semantics.
 </Note>
 
+## Run webhooks
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AEGRA_WEBHOOK_COMPACT_GRAPHS` | `deep_agent` | Comma-separated graph ids whose completion webhook sends a compact `values`: `surface`, `surface_metadata`, `reasoning`, `__interrupt__`, and every message reduced to its `id`, `type`, `additional_kwargs.created_at`, `usage_metadata` and `response_metadata` (`model_name`, `reasoning_effort`, `token_usage`). Other graphs send the full final state. Set it empty to send the full state for every graph |
+
 ## Prometheus metrics
 
 | Variable | Default | Description |

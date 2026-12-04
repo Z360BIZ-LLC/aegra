@@ -255,6 +255,7 @@ async def _send_run_webhook(
         # Same resolution the run-limits gate uses, so the callback names the
         # tenant the run was actually counted against.
         org_id=resolve_org_id(job.execution.config, job.run_metadata),
+        compact=job.identity.graph_id in settings.webhook.compact_graphs,
     )
 
 

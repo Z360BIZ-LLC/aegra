@@ -1,6 +1,7 @@
 """Webhook service for posting run completion callbacks"""
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime
 from time import perf_counter
@@ -91,6 +92,57 @@ def _promote_graph_created_at(serialized_output: dict[str, Any] | None) -> dict[
     return serialized_output
 
 
+# What the Z360 app reads from a compact completion webhook: the run's surface,
+# reasoning level and interrupt (DeepAgentWebhookController), plus each
+# message's id, type, time and token usage for billing (AskZTokenUsageService).
+# Billing walks the whole thread, using the last human message to find this run
+# and charging older messages an earlier webhook missed, so every message stays,
+# in order, without its content or tool calls.
+_COMPACT_VALUE_KEYS = ("surface", "surface_metadata", "reasoning", "__interrupt__")
+_COMPACT_RESPONSE_METADATA_KEYS = ("model_name", "reasoning_effort", "token_usage")
+
+
+def _compact_message(message: Any) -> dict[str, Any]:
+    """Keep only the fields billing reads from one serialized message."""
+    compact: dict[str, Any] = {
+        "id": _get_message_field(message, "id"),
+        "type": _get_message_field(message, "type"),
+    }
+
+    kwargs = _get_additional_kwargs(message)
+    created_at = kwargs.get("created_at") if kwargs else None
+    if created_at:
+        compact["additional_kwargs"] = {"created_at": created_at}
+
+    usage = _get_message_field(message, "usage_metadata")
+    if usage:
+        compact["usage_metadata"] = usage
+
+    response_metadata = _get_message_field(message, "response_metadata")
+    if isinstance(response_metadata, dict):
+        kept = {key: response_metadata[key] for key in _COMPACT_RESPONSE_METADATA_KEYS if key in response_metadata}
+        if kept:
+            compact["response_metadata"] = kept
+
+    return compact
+
+
+def compact_values(values: Any) -> dict[str, Any]:
+    """Reduce a run's final state to what the app reads from the webhook.
+
+    Always returns an object: the app's validation rejects ``values: null`` and
+    the whole webhook would be lost.
+    """
+    if not isinstance(values, dict):
+        return {}
+
+    compact = {key: values[key] for key in _COMPACT_VALUE_KEYS if key in values}
+    messages = values.get("messages")
+    if isinstance(messages, list):
+        compact["messages"] = [_compact_message(message) for message in messages]
+    return compact
+
+
 class WebhookService:
     """Service to handle webhook callbacks for run completions"""
 
@@ -152,6 +204,7 @@ class WebhookService:
         error_message: str | None = None,
         max_retries: int = 3,
         org_id: str | None = None,
+        compact: bool = False,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -170,6 +223,8 @@ class WebhookService:
             org_id: Organisation the run belongs to. Names the tenant in the
                 callback credential; without it the app rejects the token on
                 its org-scoped webhook routes.
+            compact: Send only what the app reads (``compact_values``)
+                instead of the full final state.
 
         Returns:
             bool: True if webhook was delivered successfully, False otherwise
@@ -186,13 +241,16 @@ class WebhookService:
         if output is not None:
             try:
                 serialized_output = serializer.serialize(output)
-                serialized_output = _promote_graph_created_at(serialized_output)
+                if not compact:
+                    serialized_output = _promote_graph_created_at(serialized_output)
             except Exception as e:
                 logger.warning(f"[webhook] Failed to serialize output for run_id={run_id}: {e}")
                 serialized_output = {
                     "error": "Output serialization failed",
                     "original_type": str(type(output)),
                 }
+        if compact:
+            serialized_output = compact_values(serialized_output)
 
         # Match LangGraph webhook format
         payload = {
@@ -208,6 +266,10 @@ class WebhookService:
 
         # Add timestamp
         payload["webhook_sent_at"] = datetime.now(UTC).isoformat()
+
+        # The body size httpx will send (same encoding as its ``json=``), so a
+        # failure metric shows whether the app refused the payload for its size.
+        payload_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
 
         client = await self._get_client()
 
@@ -234,6 +296,7 @@ class WebhookService:
                         thread_id=thread_id,
                         run_status=status,
                         attempts=attempt + 1,
+                        payload_bytes=payload_bytes,
                         status_code=response.status_code,
                     )
                     return True
@@ -272,6 +335,7 @@ class WebhookService:
             thread_id=thread_id,
             run_status=status,
             attempts=max_retries,
+            payload_bytes=payload_bytes,
             status_code=last_status_code,
             failure_class=last_failure_class,
         )
@@ -297,6 +361,7 @@ def _emit_webhook_metrics(
     thread_id: str,
     run_status: str,
     attempts: int,
+    payload_bytes: int,
     status_code: int | None = None,
     failure_class: str | None = None,
 ) -> None:
@@ -306,6 +371,7 @@ def _emit_webhook_metrics(
         "thread_id": thread_id,
         "run_status": run_status,
         "attempts": attempts,
+        "payload_bytes": payload_bytes,
     }
     if status_code is not None:
         properties["status_code"] = status_code
@@ -331,6 +397,7 @@ async def send_run_webhook(
     output: dict[str, Any] | None = None,
     error_message: str | None = None,
     org_id: str | None = None,
+    compact: bool = False,
 ) -> None:
     """
     Convenience function to send run completion webhook.
@@ -347,6 +414,7 @@ async def send_run_webhook(
                 output=output,
                 error_message=error_message,
                 org_id=org_id,
+                compact=compact,
             )
         )
         _inflight_webhook_tasks.add(task)
