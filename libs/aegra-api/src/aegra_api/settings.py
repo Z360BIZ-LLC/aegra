@@ -569,6 +569,25 @@ class ThreadTTLSettings(EnvBase):
     AEGRA_THREAD_TTL_ALLOW_DELETE: bool = True
 
 
+class WebhookSettings(EnvBase):
+    """Run completion webhook payload.
+
+    Graphs listed in AEGRA_WEBHOOK_COMPACT_GRAPHS (comma-separated graph ids)
+    send a compact ``values``: the few state keys and per-message usage fields
+    the Z360 app reads, without message content, tool calls or files. Other
+    graphs send the full final state. Set it empty to send the full state for
+    every graph again without a code change.
+    """
+
+    AEGRA_WEBHOOK_COMPACT_GRAPHS: str = "deep_agent"
+
+    @computed_field
+    @property
+    def compact_graphs(self) -> frozenset[str]:
+        """Graph ids whose completion webhook carries the compact payload."""
+        return frozenset(graph.strip() for graph in self.AEGRA_WEBHOOK_COMPACT_GRAPHS.split(",") if graph.strip())
+
+
 class EventStreamingSettings(EnvBase):
     """Agent Protocol v2 event streaming (/threads/{id}/stream/events + /commands).
 
@@ -597,6 +616,7 @@ class Settings:
         self.run_limits = RunLimitSettings()
         self.thread_ttl = ThreadTTLSettings()
         self.event_streaming = EventStreamingSettings()
+        self.webhook = WebhookSettings()
 
 
 settings = Settings()
