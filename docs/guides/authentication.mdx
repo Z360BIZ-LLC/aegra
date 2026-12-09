@@ -437,9 +437,10 @@ value a request, an assistant config or a checkpoint sends for them (from `confi
 - `thread_id`, `run_id`, `assistant_id` and `graph_id`: the run being executed
 
 `user_id` and `user_display_name` are shorthand for the user's identity and display
-name. With an auth module configured, Aegra sets them the same way. Without one,
-every caller is `anonymous`, so a client may set them to name its own user, as
-LangGraph templates do; read `langgraph_auth_user_id` when the value must come from auth.
+name. Aegra sets them only when the client did not, so a client may set them to name
+its own user, as LangGraph templates do. In this fork that holds with an auth module
+too (Z360's auth identity is the organization, and the app names the user). Read
+`langgraph_auth_user_id` when the value must come from auth.
 
 ## Provider examples
 

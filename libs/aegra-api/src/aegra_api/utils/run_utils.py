@@ -17,8 +17,8 @@ SERVER_OWNED_CONFIG_KEYS: frozenset[str] = (
     frozenset({"thread_id", "run_id", "assistant_id", "graph_id"}) | AUTH_USER_CONFIG_KEYS
 )
 
-# Caller shorthand, server-owned only when an auth module runs. Without one every caller is
-# "anonymous", and a client may name its own user here, as LangGraph templates do.
+# Caller shorthand. The Z360 fork never treats these as server-owned: our auth identity is the
+# org, so the client names its user here, as LangGraph templates do. Trust `langgraph_auth_user_id`.
 USER_SHORTHAND_KEYS: frozenset[str] = frozenset({"user_id", "user_display_name"})
 
 # A client `checkpoint` may only pick a checkpoint inside the thread the server pinned.
