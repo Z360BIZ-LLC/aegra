@@ -325,7 +325,11 @@ async def join_run(
     run_id: str,
     user: User = Depends(get_current_user),
 ) -> StreamingResponse:
-    """Wait for a run to complete and return its output.
+    """Wait for a run to complete and return the thread's state.
+
+    The body is the thread's state values (plus ``__interrupt__`` after a
+    human-review interrupt). Runs do not keep their state, so a join on an
+    older run returns the thread as it is now.
 
     Returns a chunked ``application/json`` response. While the run is still
     executing, the server sends periodic ``\\n`` heartbeat bytes to keep the
@@ -333,7 +337,7 @@ async def join_run(
     etc.). The final chunk is the JSON result. Leading whitespace is ignored
     by JSON parsers, so clients can parse the concatenated body normally.
 
-    If the run is already in a terminal state, the output is returned
+    If the run is already in a terminal state, the result is returned
     immediately with no heartbeat overhead.
 
     A run that failed, or that the wait gave up on, returns
@@ -358,17 +362,18 @@ async def join_run(
         if not run_orm:
             raise HTTPException(404, f"Run '{run_id}' not found")
 
-        if run_orm.status in TERMINAL_STATES:
-            return StreamingResponse(
-                iter([encode_output(run_result_body(run_orm, str(run_id)))]),
-                media_type="application/json",
-            )
+    # Outside the session: the result may read the checkpoint through the graph (#521).
+    if run_orm.status in TERMINAL_STATES:
+        return StreamingResponse(
+            iter([encode_output(await run_result_body(run_orm, str(run_id), user))]),
+            media_type="application/json",
+        )
 
     return StreamingResponse(
         heartbeat_wait_body(
             run_id,
             thread_id,
-            user.identity,
+            user,
             timeout=settings.worker.BG_JOB_TIMEOUT_SECS,
         ),
         media_type="application/json",
@@ -389,7 +394,8 @@ async def wait_for_run(
 
     Returns a chunked ``application/json`` response with periodic ``\\n``
     heartbeat bytes to keep the connection alive. The final chunk is the
-    JSON result. Uses ``BG_JOB_TIMEOUT_SECS`` (default 1 hour) as the
+    thread's state values (plus ``__interrupt__`` after a human-review
+    interrupt). Uses ``BG_JOB_TIMEOUT_SECS`` (default 1 hour) as the
     safety-net timeout.
 
     A run that failed, or that the wait gave up on, returns
@@ -418,7 +424,7 @@ async def wait_for_run(
         heartbeat_wait_body(
             run_id,
             thread_id,
-            user.identity,
+            user,
             timeout=settings.worker.BG_JOB_TIMEOUT_SECS,
         ),
         media_type="application/json",

@@ -29,6 +29,7 @@ from sqlalchemy import (
     Integer,
     Text,
     desc,
+    null,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -138,6 +139,12 @@ class AssistantVersion(Base):
     metadata_dict: Mapped[dict] = mapped_column(JsonbSafe, server_default=text("'{}'::jsonb"), name="metadata")
     name: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
+
+
+# Run columns every terminal write clears. ``execution_params`` rebuilds the job
+# for the worker claim, the lease reaper and the queue-expiry check, which act on
+# pending or running runs only. SQL NULL, not JSON ``null``: the column is JSONB.
+TERMINAL_RUN_CLEARED_COLUMNS: dict[str, Any] = {"execution_params": null()}
 
 
 class Thread(Base):

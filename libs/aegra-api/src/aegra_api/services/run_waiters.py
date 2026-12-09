@@ -9,22 +9,28 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, cast
 
 import structlog
+from langchain_core.runnables import RunnableConfig
 from sqlalchemy import select
 
 from aegra_api.core.orm import Run as RunORM
+from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
+from aegra_api.models.auth import User
 from aegra_api.services.executor import executor
+from aegra_api.services.langgraph_service import create_thread_config, get_langgraph_service
+from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
+_thread_state_service = ThreadStateService()
 
 # Terminal run states — used by join/wait to skip waiting
 TERMINAL_STATES = {"success", "error", "interrupted"}
 
-# The states whose output is the answer; every other one reports why there is none.
+# The states whose answer is the thread's state; every other one reports why there is none.
 _STATES_WITH_OUTPUT = frozenset({"success", "interrupted"})
 
 # The key the LangGraph SDK looks for in a wait/join body: `runs.wait()` raises
@@ -38,16 +44,25 @@ def error_envelope(error: str, message: str) -> dict[str, Any]:
     return {ERROR_KEY: {"error": error, "message": message}}
 
 
-def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = False) -> dict[str, Any]:
-    """The run's output when it has one, otherwise an ``__error__`` envelope saying why not.
+async def run_result_body(
+    run_orm: RunORM | None,
+    run_id: str,
+    user: User,
+    *,
+    timed_out: bool = False,
+) -> dict[str, Any]:
+    """The thread's state when the run produced one, otherwise an ``__error__`` envelope saying why not.
 
-    An interrupt is a human-review pause rather than a failure, so it keeps
-    returning its partial output.
+    The state comes from the thread, not the run: runs keep only their final
+    message (see ``finalize_run``). For the thread's latest run that is the run's
+    final state; a join on an older run gets the thread as it is now. An
+    interrupt is a human-review pause rather than a failure, so it returns the
+    state plus the pending ``__interrupt__`` list, as LangGraph's wait does.
     """
     if run_orm is None:
         return error_envelope("RunNotFound", f"Run '{run_id}' no longer exists")
     if run_orm.status in _STATES_WITH_OUTPUT:
-        return run_orm.output or {}
+        return await _thread_result(run_orm, user)
     if run_orm.status == "error":
         return error_envelope("Error", run_orm.error_message or "Run failed")
     if run_orm.status == "timeout":
@@ -61,10 +76,75 @@ def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = Fa
     )
 
 
+async def _thread_result(run_orm: RunORM, user: User) -> dict[str, Any]:
+    """The thread's values, plus ``__interrupt__`` when an interrupted run left one pending."""
+    values, interrupts = await _read_thread_state(run_orm, user)
+    if run_orm.status == "interrupted":
+        pending = [item for items in interrupts.values() for item in (items or [])]
+        if pending:
+            return {**values, "__interrupt__": pending}
+    return values
+
+
+async def _read_thread_state(run_orm: RunORM, user: User) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The thread's (values, interrupts): the materialized row when it is current, else the checkpoint.
+
+    ``finalize_run`` writes the run's final state onto the thread row with the
+    run's own ``updated_at``, so a row at least that new holds this run's state
+    or a later one. It is older when materialization was skipped (oversized
+    state) or failed, or when the run was cancelled; then the graph reads the
+    checkpoint, as ``GET /threads/{id}/state`` does.
+    """
+    maker = _get_session_maker()
+    async with maker() as session:
+        # Named columns: values and interrupts are deferred on the ORM class.
+        result = await session.execute(
+            select(
+                ThreadORM.values_json,
+                ThreadORM.interrupts_json,
+                ThreadORM.state_updated_at,
+                ThreadORM.metadata_json,
+            ).where(
+                ThreadORM.thread_id == run_orm.thread_id,
+                ThreadORM.user_id == run_orm.user_id,
+            )
+        )
+        thread = result.one_or_none()
+    if thread is None:
+        return {}, {}
+    materialized = (thread.values_json or {}, thread.interrupts_json or {})
+    state_updated_at = thread.state_updated_at
+    if state_updated_at is not None and run_orm.updated_at is not None and state_updated_at >= run_orm.updated_at:
+        return materialized
+
+    graph_id = (thread.metadata_json or {}).get("graph_id")
+    if not graph_id:
+        return materialized
+    try:
+        thread_config = create_thread_config(run_orm.thread_id, user)
+        config = cast(RunnableConfig, thread_config)
+        async with get_langgraph_service().get_graph(
+            graph_id,
+            config=thread_config,
+            access_context="threads.read",
+            user=user,
+        ) as graph:
+            snapshot = await graph.with_config(config).aget_state(config)
+        return _thread_state_service.materialize_state(snapshot)
+    except Exception:
+        logger.warning(
+            "Could not read the thread state for a run result, returning the materialized state",
+            run_id=run_orm.run_id,
+            thread_id=run_orm.thread_id,
+            exc_info=True,
+        )
+        return materialized
+
+
 async def read_run_result(
     run_id: str,
     thread_id: str,
-    user_id: str,
+    user: User,
     *,
     timed_out: bool = False,
 ) -> dict[str, Any]:
@@ -75,10 +155,10 @@ async def read_run_result(
             select(RunORM).where(
                 RunORM.run_id == run_id,
                 RunORM.thread_id == thread_id,
-                RunORM.user_id == user_id,
+                RunORM.user_id == user.identity,
             )
         )
-    return run_result_body(run_orm, run_id, timed_out=timed_out)
+    return await run_result_body(run_orm, run_id, user, timed_out=timed_out)
 
 
 def encode_output(output: dict[str, Any]) -> bytes:
@@ -89,7 +169,7 @@ def encode_output(output: dict[str, Any]) -> bytes:
 async def heartbeat_wait_body(
     run_id: str,
     thread_id: str,
-    user_id: str,
+    user: User,
     *,
     timeout: float,
 ) -> AsyncIterator[bytes]:
@@ -137,5 +217,5 @@ async def heartbeat_wait_body(
                     exc_info=task.exception(),
                 )
 
-    result = await read_run_result(run_id, thread_id, user_id, timed_out=timed_out)
+    result = await read_run_result(run_id, thread_id, user, timed_out=timed_out)
     yield encode_output(result)

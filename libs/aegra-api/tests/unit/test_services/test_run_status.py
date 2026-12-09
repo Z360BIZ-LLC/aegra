@@ -443,12 +443,13 @@ class TestInterruptRunBeforeDelete:
         finalize.assert_awaited_once()
         assert finalize.await_args.args == ("run-1", "thread-1")
         kwargs = finalize.await_args.kwargs
-        assert {key: kwargs[key] for key in ("user_id", "status", "thread_status", "output")} == {
+        assert {key: kwargs[key] for key in ("user_id", "status", "thread_status")} == {
             "user_id": "user-1",
             "status": "interrupted",
             "thread_status": "idle",
-            "output": {},
         }
+        # The cancelled run keeps no output record.
+        assert "output" not in kwargs
         job = kwargs["webhook_job"]
         assert job.identity.run_id == "run-1"
         assert job.identity.assistant_id == "asst-1"

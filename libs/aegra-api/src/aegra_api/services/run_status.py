@@ -15,9 +15,9 @@ import structlog
 from sqlalchemy import CursorResult, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.core.orm import TERMINAL_RUN_CLEARED_COLUMNS, _get_session_maker
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
-from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.run_job import RunJob
 from aegra_api.services.run_queue_signal import run_queue_signal
@@ -141,6 +141,7 @@ async def interrupt_unowned_run(
                 claimed_by=None,
                 lease_expires_at=None,
                 updated_at=now,
+                **TERMINAL_RUN_CLEARED_COLUMNS,
             )
             .returning(RunORM.run_id)
         ),
@@ -184,6 +185,11 @@ async def finalize_run(
     "no active runs" the way the status transition is: it is the state as of
     *this* run's completion, and a concurrent run overwrites it when it
     finishes.
+
+    ``output`` is the run's record, not its state: callers pass the run's final
+    message (``run_executor._run_output_record``) or nothing. The full state lives
+    in the checkpoint and on the thread row; storing it on every run copied the
+    whole conversation into each one.
     """
     validated_run = validate_run_status(status)
     validated_thread = validate_thread_status(thread_status)
@@ -193,6 +199,7 @@ async def finalize_run(
     run_values: dict[str, Any] = {
         "status": validated_run,
         "updated_at": now,
+        **TERMINAL_RUN_CLEARED_COLUMNS,
     }
     if output is not None:
         run_values["output"] = _safe_serialize(output, run_id)
@@ -252,7 +259,6 @@ async def interrupt_run_before_delete(run: RunORM) -> None:
         user_id=run.user_id,
         status="interrupted",
         thread_status="idle",
-        output={},
         webhook_job=job_for_run(run),
     )
 
@@ -266,8 +272,7 @@ def _safe_serialize(output: Any, run_id: str) -> Any:
     would raise *inside* the finalize_run transaction, past this fallback,
     aborting the thread-status and interrupts writes batched alongside it and
     losing an interrupted thread's resume point. Failing here instead costs
-    only the output blob, which is a reporting copy — the authoritative state
-    is the checkpoint.
+    only the output record — the authoritative state is the checkpoint.
     """
     try:
         serialized = _serializer.serialize(output)

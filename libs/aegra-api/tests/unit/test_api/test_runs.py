@@ -734,8 +734,9 @@ class TestRunsEndpoints:
 
     @pytest.mark.asyncio
     async def test_join_run_terminal_state(self, mock_user: User, mock_session: AsyncMock) -> None:
-        """Test joining a completed run returns output immediately via StreamingResponse."""
+        """Joining a completed run returns the thread's state immediately via StreamingResponse."""
         import json
+        from types import SimpleNamespace
 
         run_orm = RunORM(
             run_id="run-1",
@@ -743,18 +744,29 @@ class TestRunsEndpoints:
             user_id=mock_user.identity,
             status="success",
             input={},
-            output={"result": "done"},
+            output={"messages": [{"type": "ai", "content": "last"}]},
             created_at=datetime.now(UTC),
             updated_at=datetime.now(UTC),
         )
         mock_session.scalar.return_value = run_orm
+        thread_result = MagicMock()
+        thread_result.one_or_none.return_value = SimpleNamespace(
+            values_json={"result": "done"},
+            interrupts_json={},
+            state_updated_at=run_orm.updated_at,
+            metadata_json={"graph_id": "test-graph"},
+        )
+        mock_session.execute.return_value = thread_result
 
         ctx = MagicMock()
         ctx.__aenter__ = AsyncMock(return_value=mock_session)
         ctx.__aexit__ = AsyncMock(return_value=False)
         mock_maker = MagicMock(return_value=ctx)
 
-        with patch("aegra_api.api.runs._get_session_maker", return_value=mock_maker):
+        with (
+            patch("aegra_api.api.runs._get_session_maker", return_value=mock_maker),
+            patch("aegra_api.services.run_waiters._get_session_maker", return_value=mock_maker),
+        ):
             response = await join_run("thread-1", "run-1", mock_user)
 
         # join_run now returns StreamingResponse; consume body to get JSON

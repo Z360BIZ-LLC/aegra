@@ -568,24 +568,39 @@ class TestJoinRun:
         assert resp.status_code == 404
 
     def test_join_run_already_completed(self):
-        """Test joining an already completed run"""
+        """Joining a completed run returns the thread's state, not the run's own record."""
+        from types import SimpleNamespace
+
         app = create_test_app(include_runs=True, include_threads=False)
 
-        run = _run_row(status="success")
+        run = _run_row(status="success", output_data={"messages": [{"type": "ai", "content": "last"}]})
+        state = {"messages": [{"type": "human", "content": "hi"}, {"type": "ai", "content": "last"}]}
+        thread_row = SimpleNamespace(
+            values_json=state,
+            interrupts_json={},
+            state_updated_at=run.updated_at,
+            metadata_json={"graph_id": "test-graph"},
+        )
 
         class Session(DummySessionBase):
             async def scalar(self, _stmt):
                 return run
 
+            async def execute(self, _stmt, params=None):
+                return SimpleNamespace(one_or_none=lambda: thread_row)
+
         override_session_dependency(app, Session)
         client = make_client(app)
 
-        with patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(Session())):
+        maker = _make_session_maker(Session())
+        with (
+            patch("aegra_api.api.runs._get_session_maker", return_value=maker),
+            patch("aegra_api.services.run_waiters._get_session_maker", return_value=maker),
+        ):
             resp = client.get("/threads/test-thread-123/runs/test-run-123/join")
 
         assert resp.status_code == 200
-        # Response may vary depending on run state
-        assert isinstance(resp.json(), (dict, list))
+        assert resp.json() == state
 
 
 class TestStreamRun:

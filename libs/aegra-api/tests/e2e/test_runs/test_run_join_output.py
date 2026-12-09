@@ -7,13 +7,11 @@ from tests.e2e._utils import elog, get_e2e_client
 @pytest.mark.asyncio
 async def test_run_join_returns_actual_output():
     """
-    Test that the join endpoint returns actual run output instead of empty dict.
+    Join returns the thread's final state; the run record keeps only its final message.
 
-    This test validates the fix where final_output was being captured correctly
-    but then ignored when saving to database (hardcoded as output={}).
-
-    Before fix: join always returned {}
-    After fix: join returns the actual graph execution output
+    join used to return ``{}`` (the output was hardcoded away), then the run's
+    stored copy of the whole state. Runs no longer keep their state: join reads
+    the thread, and ``runs.output`` holds ``{"messages": [<last message>]}``.
     """
     client = get_e2e_client()
 
@@ -60,8 +58,14 @@ async def test_run_join_returns_actual_output():
     assert run_details["output"] is not None, "Run output should not be None in database"
     assert run_details["output"] != {}, "Run output should not be empty dict in database"
 
-    # Verify join and get return the same output
-    assert final_output == run_details["output"], "Join output should match stored run output"
+    # join carries the whole conversation: the human turn and the answer.
+    messages = final_output.get("messages") or []
+    assert [m.get("type") for m in messages] == ["human", "ai"], f"Unexpected join messages: {messages}"
+
+    # The run record keeps only the final message, the same one join ends with.
+    stored = run_details["output"].get("messages") or []
+    assert len(stored) == 1, f"Run output should hold one message, got {len(stored)}"
+    assert (stored[0]["id"], stored[0]["content"]) == (messages[-1]["id"], messages[-1]["content"])
 
     elog(
         "✅ Test passed - join now returns actual output instead of empty dict!",

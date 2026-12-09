@@ -4,6 +4,7 @@ Tests hit the FastAPI routes via TestClient with mocked database sessions,
 verifying HTTP status codes, request validation, and delegation behaviour.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests.fixtures.clients import create_test_app, make_client
@@ -178,12 +179,12 @@ class TestStatelessWaitForRun:
         assert resp.status_code == 422
 
     def test_delegates_to_threaded_wait(self) -> None:
-        """Successful call delegates to wait_for_run and returns output."""
+        """Successful call delegates to wait_for_run and returns the thread's state."""
         app = create_test_app(include_runs=True, include_threads=False)
 
         assistant = _assistant_row()
         run = _run_row(status="success")
-        run.output = {"result": "done"}
+        run.output = {"messages": [{"type": "ai", "content": "last"}]}
 
         class Session(DummySessionBase):
             async def scalar(self, stmt: object) -> object:
@@ -206,6 +207,16 @@ class TestStatelessWaitForRun:
             async def execute(self, stmt: object, params: object | None = None) -> object:
                 class Result:
                     rowcount = 1
+
+                    @staticmethod
+                    def one_or_none() -> object:
+                        # The thread row the waiter reads the result from.
+                        return SimpleNamespace(
+                            values_json={"result": "done"},
+                            interrupts_json={},
+                            state_updated_at=run.updated_at,
+                            metadata_json={"graph_id": "test-graph"},
+                        )
 
                 return Result()
 

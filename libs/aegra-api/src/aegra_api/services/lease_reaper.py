@@ -14,8 +14,8 @@ import structlog
 from observability.cloudwatch_emf import emit_metric
 from sqlalchemy import select, update
 
+from aegra_api.core.orm import TERMINAL_RUN_CLEARED_COLUMNS, _get_session_maker
 from aegra_api.core.orm import Run as RunORM
-from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_queue_signal import run_queue_signal
@@ -146,6 +146,7 @@ class LeaseReaper:
                     values.update(
                         status="error",
                         error_message=_MAX_RETRIES_ERROR,
+                        **TERMINAL_RUN_CLEARED_COLUMNS,
                     )
                 else:
                     values["status"] = "pending"
