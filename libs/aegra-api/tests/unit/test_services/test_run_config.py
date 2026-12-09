@@ -9,7 +9,9 @@ import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph_sdk import Auth
 
+from aegra_api.core.auth_middleware import LangGraphAuthBackend, auth_module_configured
 from aegra_api.models.auth import User
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, inject_user_context
 
@@ -28,18 +30,6 @@ USER_SHORTHAND_VALUES = {"user_id": "user-123", "user_display_name": "Test User"
 @pytest.fixture(autouse=True)
 def _no_tracing() -> Iterator[None]:
     with patch("aegra_api.services.langgraph_service.get_tracing_callbacks", return_value=[]):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def _auth_module_configured() -> Iterator[None]:
-    with patch("aegra_api.services.langgraph_service.auth_module_configured", return_value=True):
-        yield
-
-
-@pytest.fixture
-def no_auth_module() -> Iterator[None]:
-    with patch("aegra_api.services.langgraph_service.auth_module_configured", return_value=False):
         yield
 
 
@@ -127,19 +117,19 @@ def test_run_config_sets_server_values() -> None:
     assert config["run_id"] == "run-789"
 
 
-@pytest.mark.parametrize("key", sorted({**SERVER_VALUES, **USER_SHORTHAND_VALUES}))
+@pytest.mark.parametrize("key", sorted(SERVER_VALUES))
 @pytest.mark.parametrize("source", ["root", "configurable", "checkpoint"])
 def test_run_config_ignores_client_value_for_server_key(key: str, source: str) -> None:
     config = _spoofed_config(key, source)
 
-    assert config["configurable"][key] == {**SERVER_VALUES, **USER_SHORTHAND_VALUES}[key]
+    assert config["configurable"][key] == SERVER_VALUES[key]
 
 
 # The fork exposes the server's run and thread ids in metadata; every other server key stays out.
 METADATA_SERVER_VALUES = {"run_id": "run-789", "thread_id": "thread-456"}
 
 
-@pytest.mark.parametrize("key", sorted({**SERVER_VALUES, **USER_SHORTHAND_VALUES}))
+@pytest.mark.parametrize("key", sorted(SERVER_VALUES))
 def test_run_config_drops_client_metadata_for_server_key(key: str) -> None:
     metadata = _spoofed_config(key, "metadata")["metadata"]
 
@@ -155,19 +145,19 @@ def test_run_config_exposes_run_and_thread_in_metadata() -> None:
     assert config["metadata"] == {**METADATA_SERVER_VALUES, "note": "n"}
 
 
-@pytest.mark.usefixtures("no_auth_module")
+# Z360 fork: the auth identity is the org, so the app names its user even with an auth module.
+@pytest.mark.parametrize("auth_module", [True, False])
+@pytest.mark.parametrize("key", sorted(USER_SHORTHAND_VALUES))
 @pytest.mark.parametrize("source", ["root", "configurable"])
-def test_without_auth_module_client_may_name_its_user(source: str) -> None:
-    config = _spoofed_config("user_id", source)
+def test_client_may_name_its_user(auth_module: bool, key: str, source: str) -> None:
+    with patch.object(LangGraphAuthBackend, "_load_auth_instance", return_value=Auth() if auth_module else None):
+        backend = LangGraphAuthBackend()
+    with patch("aegra_api.core.auth_middleware.get_auth_backend", return_value=backend):
+        assert auth_module_configured() is auth_module
+        config = _spoofed_config(key, source)
 
-    assert config["configurable"]["user_id"] == "victim"
+    assert config["configurable"][key] == "victim"
     assert config["configurable"]["langgraph_auth_user_id"] == "user-123"
-
-
-@pytest.mark.usefixtures("no_auth_module")
-@pytest.mark.parametrize("key", sorted(SERVER_VALUES))
-def test_without_auth_module_server_keys_are_still_pinned(key: str) -> None:
-    assert _spoofed_config(key, "configurable")["configurable"][key] == SERVER_VALUES[key]
 
 
 def test_run_config_ignores_client_langgraph_auth_user() -> None:
@@ -268,7 +258,7 @@ async def test_graph_runs_on_the_pinned_thread_and_identity_despite_client_keys(
 
     attack = {
         "thread_id": "victim-thread",
-        "user_id": "victim",
+        "user_id": "app-user-5",
         "langgraph_auth_user": {"identity": "victim"},
         "metadata": {"thread_id": "victim-thread"},
     }
@@ -279,7 +269,7 @@ async def test_graph_runs_on_the_pinned_thread_and_identity_despite_client_keys(
 
     assert out["seen"] == {
         "thread_id": "thread-456",
-        "user_id": "user-123",
+        "user_id": "app-user-5",
         "auth_identity": "user-123",
         "metadata_thread_id": "thread-456",
     }
