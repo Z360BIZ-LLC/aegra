@@ -7,6 +7,8 @@ tests consume the body and parse the JSON result from the concatenated chunks.
 import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -98,9 +100,27 @@ def _make_run_orm(
         user_id="test-user",
         created_at=datetime.now(UTC),
         updated_at=datetime.now(UTC),
-        output=output or {},
+        output=output,
         error_message=error_message,
     )
+
+
+def _seat_thread_state(
+    session: AsyncMock,
+    run: RunORM,
+    values: dict[str, Any],
+    interrupts: dict[str, Any] | None = None,
+) -> None:
+    """The waiter's reads: this run row, then its thread row as materialized by the run's finalize."""
+    session.scalar.return_value = run
+    result = MagicMock()
+    result.one_or_none.return_value = SimpleNamespace(
+        values_json=values,
+        interrupts_json=interrupts or {},
+        state_updated_at=run.updated_at,
+        metadata_json={"graph_id": "test-graph"},
+    )
+    session.execute.return_value = result
 
 
 async def _consume_streaming_response(response: object) -> dict:
@@ -172,7 +192,7 @@ class TestWaitForRunExceptionPaths:
 
     @pytest.mark.asyncio
     async def test_wait_for_run_success(self) -> None:
-        """Test that completed run output is returned via streaming response."""
+        """A completed run returns the thread's state via the streaming response."""
         thread_id = "test-thread-123"
         run_id = str(uuid4())
         user = User(identity="test-user", scopes=[])
@@ -183,9 +203,14 @@ class TestWaitForRunExceptionPaths:
         session_1.scalar.side_effect = [None, _make_assistant()]
 
         session_2 = AsyncMock()
-        session_2.scalar.return_value = _make_run_orm(run_id, thread_id, output={"result": "success"})
+        # The body is the thread's state, not the run's own (final-message) record.
+        _seat_thread_state(
+            session_2,
+            _make_run_orm(run_id, thread_id, output={"messages": [{"type": "ai", "content": "last"}]}),
+            {"result": "success"},
+        )
 
-        mock_maker = _make_multi_session_maker(session_1, session_2)
+        mock_maker = _make_multi_session_maker(session_1, session_2, session_2)  # run row, then thread row
 
         with (
             patch("aegra_api.api.runs._get_session_maker", return_value=mock_maker),
@@ -262,7 +287,7 @@ class TestWaitForRunExceptionPaths:
 
     @pytest.mark.asyncio
     async def test_wait_for_run_interrupted_status(self) -> None:
-        """Test that interrupted runs return partial output."""
+        """An interrupted run returns the thread's state and its pending interrupts."""
         thread_id = "test-thread-123"
         run_id = str(uuid4())
         user = User(identity="test-user", scopes=[])
@@ -274,14 +299,14 @@ class TestWaitForRunExceptionPaths:
         session_1.scalar.side_effect = [None, _make_assistant()]
 
         session_2 = AsyncMock()
-        session_2.scalar.return_value = _make_run_orm(
-            run_id,
-            thread_id,
-            status="interrupted",
-            output={"partial": "result", "__interrupt__": [{"value": "test"}]},
+        _seat_thread_state(
+            session_2,
+            _make_run_orm(run_id, thread_id, status="interrupted"),
+            {"partial": "result"},
+            {"task-1": [{"value": "test"}]},
         )
 
-        mock_maker = _make_multi_session_maker(session_1, session_2)
+        mock_maker = _make_multi_session_maker(session_1, session_2, session_2)  # run row, then thread row
 
         with (
             patch("aegra_api.api.runs._get_session_maker", return_value=mock_maker),

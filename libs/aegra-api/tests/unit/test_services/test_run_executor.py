@@ -151,7 +151,6 @@ class TestExecuteRunCancelledError:
             user_id="user-1",
             status="error",
             thread_status="error",
-            output={},
             error="Job exceeded maximum execution time",
             error_type="TimeoutError",
             webhook_job=job,
@@ -945,6 +944,119 @@ class TestExecuteRunWebhook:
         await self._execute(_stream_filling({}, error=RuntimeError("boom")), start=AsyncMock(return_value=started))
 
         assert "run-1" not in executing_runs
+
+
+_HUMAN = {"type": "human", "content": "Book Tuesday at 3"}
+_TOOL = {"type": "tool", "content": "x" * 10_000, "tool_call_id": "call-1"}
+_ANSWER = {"type": "ai", "content": "Booked for Tuesday at 3pm."}
+
+
+def _stream_result(
+    *,
+    data: dict[str, Any],
+    state: dict[str, Any] | None,
+    materialized: dict[str, Any] | None = None,
+    interrupt: bool = False,
+    error: BaseException | None = None,
+) -> Callable[[RunJob, _GraphResult], Awaitable[_GraphResult]]:
+    """A ``_stream_graph`` stand-in that sets each part of the result separately."""
+
+    async def _fake(_job: RunJob, result: _GraphResult) -> _GraphResult:
+        result.data = data
+        result.state = state
+        result.has_interrupt = interrupt
+        if materialized is not None:
+            result.state_values = materialized
+            result.materialized = True
+        if error is not None:
+            raise error
+        return result
+
+    return _fake
+
+
+class TestRunOutputRecord:
+    """A finished run stores its final message in ``runs.output``, never its state."""
+
+    @staticmethod
+    async def _execute(
+        stream: Callable[[RunJob, _GraphResult], Awaitable[_GraphResult]],
+    ) -> tuple[dict[str, Any], AsyncMock]:
+        """Run execute_run and return finalize's kwargs and the webhook sender."""
+        finalize = AsyncMock(return_value=True)
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
+            patch("aegra_api.services.run_executor._stream_graph", stream),
+            patch("aegra_api.services.run_executor.finalize_run", finalize),
+            patch("aegra_api.services.run_executor.send_run_webhook", new_callable=AsyncMock) as send_webhook,
+            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_executor.flush_otel_spans"),
+        ):
+            mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_error = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            with contextlib.suppress(asyncio.CancelledError):
+                await execute_run(_make_job())
+        finalize.assert_awaited_once()
+        return finalize.await_args.kwargs, send_webhook
+
+    async def test_success_stores_the_final_message_and_the_webhook_still_gets_the_state(self) -> None:
+        state = {"messages": [_HUMAN, _TOOL, _ANSWER], "files": {"/notes.md": "..."}}
+
+        kwargs, send_webhook = await self._execute(_stream_result(data=state, state=state))
+
+        assert kwargs["status"] == "success"
+        assert kwargs["output"] == {"messages": [_ANSWER]}
+        assert send_webhook.await_args.kwargs["output"] == state
+
+    async def test_interrupt_takes_the_final_message_from_the_state_not_the_interrupt_notice(self) -> None:
+        notice = {"__interrupt__": [{"value": "approve?", "id": "int-1"}]}
+        asking = {"type": "ai", "content": "", "tool_calls": [{"name": "send_email", "id": "call-2", "args": {}}]}
+
+        kwargs, _send = await self._execute(
+            _stream_result(data=notice, state={"messages": [_HUMAN, asking]}, interrupt=True)
+        )
+
+        assert kwargs["status"] == "interrupted"
+        assert kwargs["output"] == {"messages": [asking]}
+
+    async def test_a_client_that_streamed_no_values_gets_the_message_from_the_materialized_state(self) -> None:
+        kwargs, _send = await self._execute(
+            _stream_result(data={}, state=None, materialized={"messages": [_HUMAN, _ANSWER]})
+        )
+
+        assert kwargs["output"] == {"messages": [_ANSWER]}
+
+    async def test_a_state_without_messages_stores_nothing(self) -> None:
+        kwargs, _send = await self._execute(_stream_result(data={"count": 2}, state={"count": 2}))
+
+        assert kwargs["output"] is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("graph exploded"), asyncio.CancelledError()],
+        ids=["error", "user-cancel"],
+    )
+    async def test_a_run_that_did_not_finish_stores_nothing(self, error: BaseException) -> None:
+        state = {"messages": [_HUMAN, _ANSWER]}
+
+        kwargs, _send = await self._execute(_stream_result(data=state, state=state, error=error))
+
+        assert kwargs["status"] in {"error", "interrupted"}
+        assert kwargs.get("output") is None
+
+    async def test_a_timeout_stores_nothing(self) -> None:
+        state = {"messages": [_HUMAN, _ANSWER]}
+        _timeout_cancellations.add("run-1")
+        try:
+            kwargs, _send = await self._execute(_stream_result(data=state, state=state, error=asyncio.CancelledError()))
+        finally:
+            _timeout_cancellations.discard("run-1")
+
+        assert kwargs["error_type"] == "TimeoutError"
+        assert kwargs.get("output") is None
 
 
 def _webhook_job() -> RunJob:

@@ -93,7 +93,7 @@ async def execute_run(job: RunJob) -> None:
                 user_id=user_id,
                 status="interrupted",
                 thread_status="interrupted",
-                output=final_output.data,
+                output=_run_output_record(final_output),
                 persist_state=final_output.materialized,
                 materialized_values=final_output.state_values,
                 materialized_interrupts=final_output.state_interrupts,
@@ -108,7 +108,7 @@ async def execute_run(job: RunJob) -> None:
                 user_id=user_id,
                 status="success",
                 thread_status="idle",
-                output=final_output.data,
+                output=_run_output_record(final_output),
                 persist_state=final_output.materialized,
                 materialized_values=final_output.state_values,
                 materialized_interrupts=final_output.state_interrupts,
@@ -134,7 +134,6 @@ async def execute_run(job: RunJob) -> None:
                 user_id=user_id,
                 status="error",
                 thread_status="error",
-                output={},
                 error=_TIMEOUT_ERROR,
                 error_type="TimeoutError",
                 webhook_job=job,
@@ -155,7 +154,6 @@ async def execute_run(job: RunJob) -> None:
                 user_id=user_id,
                 status="interrupted",
                 thread_status="idle",
-                output={},
                 webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "interrupted", started_at, terminal_reason="cancelled")
@@ -172,7 +170,6 @@ async def execute_run(job: RunJob) -> None:
             user_id=user_id,
             status="error",
             thread_status="error",
-            output={},
             error=str(exc),
             error_type=type(exc).__name__,
             webhook_job=job,
@@ -301,6 +298,23 @@ class _GraphResult:
         self.state_interrupts: dict[str, Any] = {}
         # Graph state for the completion webhook; None until one is seen or read.
         self.state: dict[str, Any] | None = None
+
+
+def _run_output_record(result: _GraphResult) -> dict[str, Any] | None:
+    """What a finished run keeps in ``runs.output``: its final message, or nothing.
+
+    The run's full state lives in the checkpoint and on the thread row; copying it
+    onto every run grew the table with the square of a thread's length. Read from
+    the final state, not the last ``values`` event, which on an interrupt can be a
+    bare ``__interrupt__`` notice; the materialized state covers clients that did
+    not stream ``values``.
+    """
+    materialized = result.state_values if result.materialized else None
+    for state in (result.state, materialized, result.data):
+        messages = state.get("messages") if isinstance(state, dict) else None
+        if isinstance(messages, list) and messages:
+            return {"messages": [messages[-1]]}
+    return None
 
 
 def _is_state(data: Any) -> bool:

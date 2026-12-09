@@ -27,6 +27,7 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from aegra_api.core.orm import TERMINAL_RUN_CLEARED_COLUMNS
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.settings import settings
 
@@ -255,6 +256,11 @@ async def claim_expired_run(session: AsyncSession, run_id: str, *, error: str) -
             RunORM.claimed_by.is_(None),
             RunORM.pending_reason == "org",
         )
-        .values(status="error", error_message=error, updated_at=datetime.now(UTC))
+        .values(
+            status="error",
+            error_message=error,
+            updated_at=datetime.now(UTC),
+            **TERMINAL_RUN_CLEARED_COLUMNS,
+        )
     )
     return bool(result.rowcount)  # type: ignore[union-attr]

@@ -54,7 +54,8 @@ The happy path of a single run, step by step:
 3. **Worker** picks up the job via `BLPOP` (blocking pop — instant delivery, no polling).
 4. **Worker** atomically checks thread FIFO order and organization capacity in
    PostgreSQL. An admitted run acquires a lease, executes the graph, heartbeats
-   every 10s, and finalizes its status and output. A blocked run remains
+   every 10s, and finalizes its status and final message (clearing its execution
+   params, which only pending and running runs need). A blocked run remains
    `pending` for the promoter to dispatch later.
 5. **Worker** publishes each event to Redis Pub/Sub for real-time streaming.
 6. **SSE Broker** subscribes to Redis Pub/Sub and relays events.

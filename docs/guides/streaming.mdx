@@ -97,7 +97,7 @@ During streaming, you'll receive these event types:
 ## Serialized graph values
 
 Graph state and streamed events are converted to JSON-compatible values before
-they are sent over SSE or stored in the run output. Dataclasses are serialized
+they are sent over SSE or stored on the thread. Dataclasses are serialized
 recursively by field, and common Python values use these representations:
 
 | Python value | JSON representation |
@@ -168,7 +168,13 @@ result = await client.runs.wait(
 print(result)
 ```
 
-This calls `POST /threads/{thread_id}/runs/wait` and returns the final output.
+This calls `POST /threads/{thread_id}/runs/wait` and returns the thread's state once the run
+finishes.
+
+Runs don't keep their state. `runs.wait()` and `runs.join()` return the thread's current state
+values, so a join on an older run returns the thread as it is now. The run record's `output` holds
+only the run's final message (`{"messages": [<last message>]}`), or nothing when the run failed,
+was cancelled or produced no messages; read the full state with `client.threads.get_state()`.
 
 If the run fails, the body is an error envelope instead of an output:
 
@@ -179,8 +185,8 @@ If the run fails, the body is an error envelope instead of an output:
 `client.runs.wait()` raises on that envelope by default; pass `raise_error=False` to get it
 back as a dict. The same envelope is returned when the wait gives up before the run reaches a
 terminal state (`TimeoutError` or `IncompleteRun`), and by `client.runs.join()`, which returns it
-rather than raising. An interrupted run is not a failure — it returns its partial output with
-`__interrupt__`.
+rather than raising. An interrupted run is not a failure — it returns the thread's state plus
+its pending interrupts under `__interrupt__`.
 
 ## Subgraph streaming
 
@@ -233,9 +239,9 @@ run = await client.runs.create(
 run = await client.runs.get(thread_id=thread_id, run_id=run["run_id"])
 print(run["status"])  # "pending", "running", "success", "error"
 
-# Wait for completion and get output
-output = await client.runs.join(thread_id=thread_id, run_id=run["run_id"])
-print(output)
+# Wait for completion and get the thread's state
+state = await client.runs.join(thread_id=thread_id, run_id=run["run_id"])
+print(state)
 ```
 
 ## Cancelling runs

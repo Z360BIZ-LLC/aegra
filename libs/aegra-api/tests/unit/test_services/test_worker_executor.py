@@ -810,7 +810,6 @@ class TestExecuteAndRelease:
             user_id="user-1",
             status="interrupted",
             thread_status="idle",
-            output={},
             webhook_job=mock_load.return_value,
         )
         assert run_id not in explicit_run_cancellations
@@ -919,7 +918,6 @@ class TestExecuteAndRelease:
             user_id="user-1",
             status="interrupted",
             thread_status="idle",
-            output={},
             webhook_job=mock_load.return_value,
         )
         assert run_id not in explicit_run_cancellations

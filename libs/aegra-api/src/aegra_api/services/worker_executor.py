@@ -78,7 +78,6 @@ async def _cleanup_cancelled_execution(run_id: str, execution_task: asyncio.Task
             user_id=user_id,
             status="interrupted",
             thread_status="idle",
-            output={},
             webhook_job=await _load_webhook_job(run_id),
         )
     except Exception:
