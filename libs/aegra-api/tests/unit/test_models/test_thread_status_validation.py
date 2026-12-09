@@ -83,3 +83,15 @@ class TestThreadSearchRequestStatusValidation:
         """Test that ThreadSearchRequest rejects invalid status values."""
         with pytest.raises(ValueError, match="Invalid thread status"):
             ThreadSearchRequest(status="invalid_status")
+
+
+class TestThreadSearchRequestSelectValidation:
+    """Omitted and null select. The fork supports projection (#330); test_thread_search_validation.py covers it."""
+
+    def test_thread_search_request_allows_omitted_select(self: "TestThreadSearchRequestSelectValidation") -> None:
+        request = ThreadSearchRequest()
+        assert request.select is None
+
+    def test_thread_search_request_allows_null_select(self: "TestThreadSearchRequestSelectValidation") -> None:
+        request = ThreadSearchRequest(select=None)
+        assert request.select is None

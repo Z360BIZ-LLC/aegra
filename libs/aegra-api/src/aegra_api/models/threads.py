@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
+from aegra_api.models.entity_ids import ENTITY_ID_PATTERN, MAX_ENTITY_ID_LENGTH
 from aegra_api.models.search_limit import (
     resolve_search_limit,
     search_limit_json_schema_extra,
@@ -16,6 +17,7 @@ from aegra_api.utils.status_compat import validate_thread_status
 # (timedelta.max is ~1.44e9 minutes); rejects inf/1e308 at validation time.
 MAX_TTL_MINUTES = 1_000_000_000
 
+MAX_THREAD_ID_LENGTH = MAX_ENTITY_ID_LENGTH
 # Subset of the LangGraph SDK's ThreadSelectField that this server can project.
 SUPPORTED_SELECT_FIELDS: frozenset[str] = frozenset(
     {"thread_id", "status", "created_at", "updated_at", "metadata", "values", "interrupts"}
@@ -71,7 +73,15 @@ class ThreadCreate(BaseModel):
     thread_id: str | None = Field(
         None,
         alias="threadId",
-        description="Optional client-provided thread ID for idempotent creation",
+        min_length=1,
+        max_length=MAX_THREAD_ID_LENGTH,
+        pattern=ENTITY_ID_PATTERN,
+        description=(
+            "Optional client-provided thread ID for idempotent creation. "
+            "Omit or null to let the server generate a UUID. "
+            f"When set, 1–{MAX_THREAD_ID_LENGTH} characters and not blank "
+            "(must fit PostgreSQL btree keys uncompressed)."
+        ),
     )
     if_exists: str | None = Field(
         "raise",
@@ -90,11 +100,22 @@ class ThreadUpdate(BaseModel):
     metadata: dict[str, Any] | None = Field(None, description="Thread metadata to update")
 
 
+class ThreadPruneRequest(BaseModel):
+    """Request body for POST /threads/prune"""
+
+    thread_ids: list[str] = Field(..., description="Threads to prune. Ids the caller cannot see are skipped.")
+    strategy: Literal["delete", "keep_latest"] = Field(
+        "delete",
+        description="'delete' removes the threads entirely; 'keep_latest' keeps each thread and its latest state.",
+    )
+
+
 class ThreadPruneResponse(BaseModel):
     """Response model for POST /threads/prune"""
 
-    deleted: int = Field(0, description="Expired threads fully deleted (strategy 'delete')")
-    pruned: int = Field(0, description="Expired threads whose history was pruned (strategy 'keep_latest')")
+    pruned_count: int = Field(0, description="Threads deleted or pruned by this request")
+    deleted: int = Field(0, description="Threads fully deleted (strategy 'delete')")
+    pruned: int = Field(0, description="Threads whose history was pruned (strategy 'keep_latest')")
     skipped: int = Field(
         0,
         description="Expired threads left untouched because they use a DeltaChannel, "

@@ -10,12 +10,13 @@ frozen=True for immutability. Serialization uses model_dump/model_validate
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aegra_api.models.auth import User
-from aegra_api.models.runs import MultitaskStrategy
+from aegra_api.models.runs import Durability, MultitaskStrategy
 
 if TYPE_CHECKING:
     from aegra_api.core.orm import Run as RunORM
@@ -29,6 +30,10 @@ class RunIdentity(BaseModel):
     run_id: str
     thread_id: str
     graph_id: str
+    # Run-row columns the completion webhook reports; carried here because stateless
+    # cleanup can delete the row before the webhook is built.
+    assistant_id: str | None = None
+    created_at: datetime | None = None
 
 
 class RunExecution(BaseModel):
@@ -42,6 +47,8 @@ class RunExecution(BaseModel):
     stream_mode: str | list[str] | None = None
     checkpoint: dict[str, Any] | None = None
     command: dict[str, Any] | None = None
+    # Resolved at creation (run field, then server default); None keeps LangGraph's default.
+    durability: Durability | None = None
     # When true, stream via the native v3 protocol producer for Agent Protocol v2.
     event_streaming_v2: bool = False
 
@@ -56,6 +63,8 @@ class RunBehavior(BaseModel):
     multitask_strategy: MultitaskStrategy = "enqueue"
     subgraphs: bool = False
     webhook_url: str | None = None
+    # Upstream's delivery field; never set here, so its webhook delivery stays dormant.
+    webhook: str | None = None
 
     @field_validator("multitask_strategy", mode="before")
     @classmethod
@@ -102,15 +111,38 @@ class RunJob(BaseModel):
         params = run_orm.execution_params
         if params is None:
             raise ValueError(f"Run {run_orm.run_id} has no execution_params")
+        persisted = getattr(run_orm, "multitask_strategy", None)
+        return cls.from_execution_params(
+            params,
+            run_id=run_orm.run_id,
+            thread_id=run_orm.thread_id,
+            assistant_id=run_orm.assistant_id,
+            created_at=run_orm.created_at,
+            multitask_strategy=persisted if isinstance(persisted, str) else None,
+        )
+
+    @classmethod
+    def from_execution_params(
+        cls,
+        params: dict[str, Any],
+        *,
+        run_id: str,
+        thread_id: str,
+        assistant_id: str | None = None,
+        created_at: datetime | None = None,
+        multitask_strategy: str | None = None,
+    ) -> RunJob:
+        """Reconstruct a RunJob from the ``execution_params`` JSONB plus the row's own columns."""
         behavior = dict(params.get("behavior") or {})
         if behavior.get("multitask_strategy") is None:
-            persisted = getattr(run_orm, "multitask_strategy", None)
-            behavior["multitask_strategy"] = persisted if isinstance(persisted, str) else "enqueue"
+            behavior["multitask_strategy"] = multitask_strategy or "enqueue"
         return cls(
             identity=RunIdentity(
-                run_id=run_orm.run_id,
-                thread_id=run_orm.thread_id,
+                run_id=run_id,
+                thread_id=thread_id,
                 graph_id=params["graph_id"],
+                assistant_id=assistant_id,
+                created_at=created_at,
             ),
             user=User.model_validate(params["user"]),
             execution=RunExecution.model_validate(params["execution"]),

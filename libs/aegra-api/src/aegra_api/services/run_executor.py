@@ -8,16 +8,18 @@ Single source of truth for executing a graph run. Both LocalExecutor
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any
 
 import structlog
 from observability.cloudwatch_emf import emit_metric
 
-from aegra_api.core.active_runs import active_runs
+from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
+from aegra_api.observability.otel import flush_otel_spans
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.graph_streaming import stream_graph_events
@@ -30,6 +32,7 @@ from aegra_api.services.run_limits import resolve_org_id
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
+from aegra_api.services.webhook_delivery import finish_executing
 from aegra_api.services.webhook_service import send_run_webhook
 from aegra_api.settings import settings
 from aegra_api.utils.run_utils import map_command_to_langgraph
@@ -66,6 +69,10 @@ async def execute_run(job: RunJob) -> None:
     # below. If start_run itself raises, RunDurationMs ends up ~0 — accurate,
     # since the graph never started.
     started_at = perf_counter()
+    # Upstream's webhook bookkeeping; dormant here because behavior.webhook is never set.
+    result = _GraphResult()
+    run_started_at: datetime | None = None
+    executing_runs.add(run_id)
 
     try:
         if not await start_run(run_id, user_id=user_id):
@@ -74,9 +81,10 @@ async def execute_run(job: RunJob) -> None:
         # Rebind so RunDurationMs measures only graph execution, not the
         # preceding status-update DB write.
         started_at = perf_counter()
+        run_started_at = datetime.now(UTC)
         _emit_run_started_metric(job)
 
-        final_output = await _stream_graph(job)
+        final_output = await _stream_graph(job, result)
 
         if final_output.has_interrupt:
             finalized = await finalize_run(
@@ -89,6 +97,7 @@ async def execute_run(job: RunJob) -> None:
                 persist_state=final_output.materialized,
                 materialized_values=final_output.state_values,
                 materialized_interrupts=final_output.state_interrupts,
+                webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "interrupted", started_at)
             await _send_run_webhook(job, "interrupted", final_output.data)
@@ -103,6 +112,7 @@ async def execute_run(job: RunJob) -> None:
                 persist_state=final_output.materialized,
                 materialized_values=final_output.state_values,
                 materialized_interrupts=final_output.state_interrupts,
+                webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "success", started_at)
             await _send_run_webhook(job, "success", final_output.data)
@@ -126,6 +136,8 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="error",
                 output={},
                 error=_TIMEOUT_ERROR,
+                error_type="TimeoutError",
+                webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "error", started_at, terminal_reason="timeout")
             await _send_run_webhook(job, "error", {}, error_message=_TIMEOUT_ERROR)
@@ -144,6 +156,7 @@ async def execute_run(job: RunJob) -> None:
                 status="interrupted",
                 thread_status="idle",
                 output={},
+                webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "interrupted", started_at, terminal_reason="cancelled")
             await _send_run_webhook(job, "cancelled", {})
@@ -161,6 +174,8 @@ async def execute_run(job: RunJob) -> None:
             thread_status="error",
             output={},
             error=str(exc),
+            error_type=type(exc).__name__,
+            webhook_job=job,
         )
         _emit_run_terminal_metrics(job, "error", started_at, error_class=type(exc).__name__)
         await _send_run_webhook(job, "error", {}, error_message=str(exc))
@@ -175,9 +190,11 @@ async def execute_run(job: RunJob) -> None:
         _shutdown_cancellations.discard(run_id)
         _timeout_cancellations.discard(run_id)
         active_runs.pop(run_id, None)
+        finish_executing(job, values=result.state, run_started_at=run_started_at)
         if not resumes_elsewhere:
             await streaming_service.cleanup_run(run_id)
             await _signal_run_done(run_id)
+            await _best_effort_flush(run_id)
 
 
 # ------------------------------------------------------------------
@@ -226,6 +243,18 @@ def _run_metric_properties(job: RunJob) -> dict[str, Any]:
     }
 
 
+async def _best_effort_flush(run_id: str) -> None:
+    """Flush OTEL after cleanup and completion signaling without disrupting either."""
+    try:
+        flushed = await asyncio.to_thread(flush_otel_spans)
+        if not flushed:
+            logger.warning("OTEL span flush incomplete (some spans may be lost)", run_id=run_id)
+    except asyncio.CancelledError:
+        logger.warning("OTEL span flush cancelled (best-effort)", run_id=run_id)
+    except Exception:
+        logger.warning("OTEL span flush failed (best-effort)", run_id=run_id, exc_info=True)
+
+
 async def _best_effort_signal(fn: Any, *args: Any) -> None:
     """Call a signaling function, logging but not raising on failure.
 
@@ -262,7 +291,7 @@ async def _send_run_webhook(
 class _GraphResult:
     """Accumulates output and interrupt state during graph streaming."""
 
-    __slots__ = ("data", "has_interrupt", "materialized", "state_values", "state_interrupts")
+    __slots__ = ("data", "has_interrupt", "materialized", "state_values", "state_interrupts", "state")
 
     def __init__(self) -> None:
         self.data: dict[str, Any] = {}
@@ -270,16 +299,37 @@ class _GraphResult:
         self.materialized: bool = False
         self.state_values: dict[str, Any] = {}
         self.state_interrupts: dict[str, Any] = {}
+        # Graph state for the completion webhook; None until one is seen or read.
+        self.state: dict[str, Any] | None = None
 
 
-async def _stream_graph(job: RunJob) -> _GraphResult:
-    """Load the graph, stream events to the broker, return final output."""
+def _is_state(data: Any) -> bool:
+    # Interrupt notices are re-emitted as values events but carry no state.
+    return isinstance(data, dict) and set(data) != {"__interrupt__"}
+
+
+async def _read_final_state(graph: Any, job: RunJob) -> dict[str, Any] | None:
+    """The thread's latest checkpointed values, whichever stream modes the client chose."""
+    try:
+        snapshot = await graph.aget_state(create_thread_config(job.identity.thread_id, job.user))
+    except Exception:
+        # Best effort: the webhook falls back to the values streamed so far.
+        logger.warning("Could not read the final state for the run webhook", run_id=job.identity.run_id, exc_info=True)
+        return None
+    return snapshot.values if snapshot is not None else None
+
+
+async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _GraphResult:
+    """Load the graph, stream events to the broker, return final output.
+
+    Pass *result* to keep the values streamed so far when the run fails midway.
+    """
     run_config = _build_run_config(job)
     execution_input = _resolve_input(job)
     stream_modes = _resolve_stream_modes(job.execution.stream_mode)
 
     langgraph_service = get_langgraph_service()
-    result = _GraphResult()
+    result = result if result is not None else _GraphResult()
 
     async with (
         langgraph_service.get_graph(
@@ -295,6 +345,10 @@ async def _stream_graph(job: RunJob) -> _GraphResult:
             await _stream_native_v2(job, graph, execution_input, run_config, result)
         else:
             await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+        if job.behavior.webhook:
+            final_state = await _read_final_state(graph, job)
+            if final_state is not None:
+                result.state = final_state
 
         # Still inside the graph context (checkpointer attached): capture the
         # graph's logical state to materialize onto the thread row.
@@ -342,6 +396,7 @@ async def _stream_legacy(
         stream_mode=stream_modes,
         context=job.execution.context,
         subgraphs=job.behavior.subgraphs,
+        durability=job.execution.durability,
         on_checkpoint=lambda _: None,
         on_task_result=lambda _: None,
     ):
@@ -352,6 +407,8 @@ async def _stream_legacy(
             result.has_interrupt = True
         if event_type.startswith("values"):
             result.data = event_data
+        if event_type == "values" and _is_state(event_data):
+            result.state = event_data
 
 
 async def _stream_native_v2(
@@ -373,6 +430,7 @@ async def _stream_native_v2(
         input_data=execution_input,
         config=run_config,
         context=job.execution.context,
+        durability=job.execution.durability,
     ):
         event_id = await broker_manager.allocate_event_id(run_id)
         await streaming_service.put_to_broker(run_id, event_id, (method, event))
@@ -385,6 +443,8 @@ async def _stream_native_v2(
             result.has_interrupt = True
         if method == "values" and isinstance(data, dict):
             result.data = data
+            if _is_state(data):
+                result.state = data
 
 
 def _build_run_config(job: RunJob) -> dict[str, Any]:
@@ -393,6 +453,8 @@ def _build_run_config(job: RunJob) -> dict[str, Any]:
         job.identity.run_id,
         job.identity.thread_id,
         job.user,
+        assistant_id=job.identity.assistant_id,
+        graph_id=job.identity.graph_id,
         additional_config=job.execution.config,
         checkpoint=job.execution.checkpoint,
     )

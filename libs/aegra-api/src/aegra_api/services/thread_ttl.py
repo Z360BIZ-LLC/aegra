@@ -14,7 +14,7 @@ and picked up on a later tick once their runs settle.
 import asyncio
 import contextlib
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import Literal
@@ -40,90 +40,6 @@ logger = structlog.getLogger(__name__)
 # Rows claimed per transaction. Bounds lock-hold time and the window a user
 # DELETE on a claimed thread blocks on the thread_ttl cascade.
 _CLAIM_BATCH = 100
-
-# --- keep_latest pruning SQL -------------------------------------------------
-# Raw SQL over the psycopg lg_pool against checkpointer-owned tables. Pinned to
-# the schema of langgraph-checkpoint-postgres 3.x (base.py MIGRATIONS); the
-# schema-drift canary in tests/unit/test_services/test_thread_ttl.py fails
-# loudly if a package bump changes the assumptions below.
-
-# One probe, two answers, one index scan on checkpoints_thread_id_idx.
-#
-# has_prunable_history — idle keep_latest cycles skip the three DELETEs below:
-# history is prunable only when some namespace holds more than one checkpoint.
-#
-# uses_delta_channels — a channel annotated with langgraph's DeltaChannel stores
-# only a sentinel per step and one _DeltaSnapshot blob every snapshot_frequency
-# updates; its value is reconstructed by walking the parent chain back to that
-# snapshot. Dropping intermediate checkpoints and their writes severs the chain,
-# and the surviving head is rarely a snapshot point, so the channel silently
-# reconstructs as EMPTY — no error, no exception, the conversation is just gone.
-# deepagents puts `messages` on a DeltaChannel, so this is every deep-agent
-# thread. langgraph records per-channel counters in checkpoint metadata while a
-# delta channel is awaiting its next snapshot, and removes the key when the
-# counters go to zero; a thread that never used delta channels never has it.
-# Any checkpoint carrying it is therefore proof the thread is delta-backed.
-_PRUNE_PROBE_SQL = """
-SELECT
-    EXISTS (
-        SELECT 1 FROM checkpoints
-        WHERE thread_id = %(tid)s
-        GROUP BY checkpoint_ns
-        HAVING count(*) > 1
-    ) AS has_prunable_history,
-    EXISTS (
-        SELECT 1 FROM checkpoints
-        WHERE thread_id = %(tid)s
-          AND jsonb_exists(metadata, 'counters_since_delta_snapshot')
-    ) AS uses_delta_channels
-"""
-
-# Latest checkpoint per (thread_id, checkpoint_ns) = max(checkpoint_id):
-# checkpoint_ids are monotonic and langgraph's own "latest" is
-# ORDER BY checkpoint_id DESC.
-_PRUNE_CHECKPOINTS_SQL = """
-DELETE FROM checkpoints c
-USING (
-    SELECT checkpoint_ns, max(checkpoint_id) AS latest_id
-    FROM checkpoints
-    WHERE thread_id = %(tid)s
-    GROUP BY checkpoint_ns
-) keep
-WHERE c.thread_id = %(tid)s
-  AND c.checkpoint_ns = keep.checkpoint_ns
-  AND c.checkpoint_id <> keep.latest_id
-"""
-
-# Writes of surviving checkpoints are pending writes needed on resume — keep
-# them; drop writes whose checkpoint is gone.
-_PRUNE_WRITES_SQL = """
-DELETE FROM checkpoint_writes w
-WHERE w.thread_id = %(tid)s
-  AND NOT EXISTS (
-      SELECT 1 FROM checkpoints c
-      WHERE c.thread_id = w.thread_id
-        AND c.checkpoint_ns = w.checkpoint_ns
-        AND c.checkpoint_id = w.checkpoint_id
-  )
-"""
-
-# A kept checkpoint may reference OLD blob versions for unchanged channels, so
-# keeping max(version) would corrupt state. Keep exactly the (channel, version)
-# pairs the surviving checkpoints reference — the same join langgraph's own
-# SELECT_SQL performs to load channel_values.
-_PRUNE_BLOBS_SQL = """
-DELETE FROM checkpoint_blobs b
-WHERE b.thread_id = %(tid)s
-  AND NOT EXISTS (
-      SELECT 1
-      FROM checkpoints c,
-           jsonb_each_text(c.checkpoint -> 'channel_versions') AS cv(channel, version)
-      WHERE c.thread_id = b.thread_id
-        AND c.checkpoint_ns = b.checkpoint_ns
-        AND cv.channel = b.channel
-        AND cv.version = b.version
-  )
-"""
 
 
 class ThreadTTLConfig(BaseModel):
@@ -187,33 +103,13 @@ def _reject_forbidden_delete(config: ThreadTTLConfig, *, source: str) -> ThreadT
 
 
 async def _prune_checkpoint_history(thread_id: str) -> bool:
-    """Delete all checkpoint history for a thread except the latest state.
-
-    Returns False when the thread is delta-backed and was left untouched, so
-    the caller can report it separately from a real compaction.
-
-    One explicit transaction (the lg_pool is autocommit): a concurrent reader
-    sees pre- or post-prune state, never a torn middle. Idempotent — a re-run
-    deletes nothing further.
-    """
-    pool = db_manager.lg_pool
-    if pool is None:
-        raise RuntimeError("Database not initialized")
-    async with pool.connection() as conn:
-        cursor = await conn.execute(_PRUNE_PROBE_SQL, {"tid": thread_id})
-        row = await cursor.fetchone()
-        # The lg_pool is configured with row_factory=dict_row — access by name.
-        if row is None:
-            return True
-        if row["uses_delta_channels"]:
-            logger.info("Skipping delta-backed thread in keep_latest prune", thread_id=thread_id)
-            return False
-        if not row["has_prunable_history"]:
-            return True
-        async with conn.transaction():
-            await conn.execute(_PRUNE_CHECKPOINTS_SQL, {"tid": thread_id})
-            await conn.execute(_PRUNE_WRITES_SQL, {"tid": thread_id})
-            await conn.execute(_PRUNE_BLOBS_SQL, {"tid": thread_id})
+    """Keep only the latest checkpoint of each namespace; DeltaChannel threads stay whole."""
+    try:
+        await db_manager.get_checkpointer().aprune([thread_id], strategy="keep_latest")
+    except NotImplementedError:
+        # A DeltaChannel value is rebuilt from ancestor writes; pruning them empties it (#688).
+        logger.warning("keep_latest skipped: thread uses a DeltaChannel", thread_id=thread_id)
+        return False
     return True
 
 
@@ -360,6 +256,45 @@ async def prune_expired_threads_for_user(
         total_skipped += skipped
         failed.update(failed_ids)
     return total_deleted, total_pruned, total_skipped
+
+
+async def prune_threads_by_id(
+    session: AsyncSession,
+    *,
+    thread_ids: Sequence[str],
+    strategy: Literal["delete", "keep_latest"],
+    user_id: str,
+    auth_filter: ColumnElement[bool] | None = None,
+) -> int:
+    """Apply a prune strategy to the caller's named threads now; return how many were pruned.
+
+    Ids the caller cannot see, and threads with active runs, are skipped, as in the TTL sweep.
+    """
+    active_runs_exist = (
+        select(RunORM.run_id)
+        .where(RunORM.thread_id == ThreadORM.thread_id, RunORM.status.in_(("pending", "running")))
+        .exists()
+    )
+    stmt = select(ThreadORM.thread_id).where(
+        ThreadORM.thread_id.in_(thread_ids), ThreadORM.user_id == user_id, ~active_runs_exist
+    )
+    if auth_filter is not None:
+        stmt = stmt.where(auth_filter)
+    # SKIP LOCKED: a thread mid run-creation holds a key-share lock; waiting on it would
+    # recheck active runs against a stale snapshot and cascade-delete the new run.
+    owned = list((await session.scalars(stmt.with_for_update(skip_locked=True, of=ThreadORM))).all())
+
+    if strategy == "delete":
+        await db_manager.get_checkpointer().aprune(owned, strategy="delete")
+        await session.execute(delete(ThreadORM).where(ThreadORM.thread_id.in_(owned)))
+        await session.commit()
+        return len(owned)
+
+    pruned = 0
+    for thread_id in owned:
+        pruned += await _prune_checkpoint_history(thread_id)
+    await session.commit()
+    return pruned
 
 
 class ThreadTTLSweeper:

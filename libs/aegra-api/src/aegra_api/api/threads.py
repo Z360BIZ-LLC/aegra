@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,11 +18,12 @@ from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
+from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.database import db_manager
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
-from aegra_api.core.orm import get_session
+from aegra_api.core.orm import _get_session_maker, get_session
 from aegra_api.models import (
     Thread,
     ThreadCheckpoint,
@@ -30,6 +31,7 @@ from aegra_api.models import (
     ThreadCreate,
     ThreadHistoryRequest,
     ThreadList,
+    ThreadPruneRequest,
     ThreadPruneResponse,
     ThreadSearchRequest,
     ThreadState,
@@ -41,6 +43,7 @@ from aegra_api.models import (
 )
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, AgentProtocolError
 from aegra_api.models.search_limit import effective_search_limit
+from aegra_api.services.run_status import interrupt_run_before_delete
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_search_projection import thread_search_projection
 from aegra_api.services.thread_state_service import ThreadStateService
@@ -48,13 +51,27 @@ from aegra_api.services.thread_ttl import (
     delete_strategy_allowed,
     get_thread_ttl_config,
     prune_expired_threads_for_user,
+    prune_threads_by_id,
 )
-from aegra_api.utils.run_utils import strip_pinned_config_keys
+from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
+from aegra_api.utils.run_utils import checkpoint_coordinates
 
 router = APIRouter(tags=["Threads"], dependencies=auth_dependency)
 logger = structlog.getLogger(__name__)
 
 thread_state_service = ThreadStateService()
+
+
+async def _get_thread_graph_id(thread_id: str, user: User) -> str | None:
+    """Resolve graph_id via a short-lived session, so the caller's checkpoint ops hold no pool connection."""
+    maker = _get_session_maker()
+    async with maker() as session:
+        stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
+        thread = await session.scalar(stmt)
+        if not thread:
+            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread_metadata = thread.metadata_json or {}
+        return thread_metadata.get("graph_id")
 
 
 # --- Sort resolution for /threads/search ---
@@ -160,7 +177,7 @@ def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | 
     )
 
 
-async def _materialize_thread_state_row(agent: Any, thread_id: str, user: User, session: AsyncSession) -> None:
+async def _materialize_thread_state_row(agent: Any, thread_id: str, user: User) -> None:
     """Persist the thread's current logical state (values + interrupts) onto the
     thread row so /threads/search can project it. Best-effort — never raises."""
     from aegra_api.services.langgraph_service import create_thread_config
@@ -169,12 +186,15 @@ async def _materialize_thread_state_row(agent: Any, thread_id: str, user: User, 
         config = create_thread_config(thread_id, user)
         snapshot = await agent.aget_state(config)
         values, interrupts = thread_state_service.materialize_state(snapshot)
-        await session.execute(
-            update(ThreadORM)
-            .where(ThreadORM.thread_id == thread_id)
-            .values(values_json=values, interrupts_json=interrupts, state_updated_at=datetime.now(UTC))
-        )
-        await session.commit()
+        # Short-lived session: the route holds none while it reads checkpoints (#521).
+        maker = _get_session_maker()
+        async with maker() as session:
+            await session.execute(
+                update(ThreadORM)
+                .where(ThreadORM.thread_id == thread_id)
+                .values(values_json=values, interrupts_json=interrupts, state_updated_at=datetime.now(UTC))
+            )
+            await session.commit()
     except Exception:
         logger.warning("Thread state materialization after update failed (best-effort)", thread_id=thread_id)
 
@@ -388,18 +408,27 @@ async def update_thread(
         if isinstance(handler_meta, dict):
             request.metadata = {**(request.metadata or {}), **handler_meta}
 
+    # This read is the 404 probe and the ownership check; the merge below does
+    # not read the column into Python, so it cannot lose a concurrent writer's
+    # keys no matter how long this request takes.
     stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
     thread = await session.scalar(stmt)
 
     if not thread:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-    thread.updated_at = datetime.now(UTC)
-
+    values: dict[str, Any] = {"updated_at": datetime.now(UTC)}
     if request.metadata:
-        current_metadata = dict(thread.metadata_json or {})
-        current_metadata.update(request.metadata)
-        thread.metadata_json = current_metadata
+        values["metadata_json"] = jsonb_shallow_merge(
+            ThreadORM.metadata_json, jsonb_patch(request.metadata, "metadata_patch")
+        )
+
+    await session.execute(
+        update(ThreadORM)
+        .where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
 
     await session.commit()
     await session.refresh(thread)
@@ -413,7 +442,6 @@ async def get_thread_state(
     subgraphs: bool = Query(False, description="Include states from subgraphs"),
     checkpoint_ns: str | None = Query(None, description="Checkpoint namespace to scope lookup"),
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> ThreadState:
     """Get the current state of a thread.
 
@@ -422,13 +450,7 @@ async def get_thread_state(
     executed), returns an empty state.
     """
     try:
-        stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-        thread = await session.scalar(stmt)
-        if not thread:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
-
-        thread_metadata = thread.metadata_json or {}
-        graph_id = thread_metadata.get("graph_id")
+        graph_id = await _get_thread_graph_id(thread_id, user)
         if not graph_id:
             logger.info(
                 "state GET: no graph_id set for thread %s, returning empty state",
@@ -513,7 +535,6 @@ async def update_thread_state(
     thread_id: str,
     request: ThreadStateUpdate,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> ThreadState | ThreadStateUpdateResponse:
     """Update thread state or retrieve it via POST.
 
@@ -531,22 +552,18 @@ async def update_thread_state(
     """
     # GET-shim only fires when body has no mutation or checkpoint targeting.
     if request.values is None and request.as_node is None and request.checkpoint_id is None and not request.checkpoint:
+        # The route authorizes as threads.update, whose returned dict is not a filter, so authorize the read here.
+        filters = await handle_event(build_auth_context(user, "threads", "read"), {"thread_id": thread_id})
+        await ensure_thread_visible(thread_id, user, filters)
         return await get_thread_state(
             thread_id=thread_id,
             subgraphs=request.subgraphs or False,
             checkpoint_ns=request.checkpoint_ns,
             user=user,
-            session=session,
         )
 
     try:
-        stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-        thread = await session.scalar(stmt)
-        if not thread:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
-
-        thread_metadata = thread.metadata_json or {}
-        graph_id = thread_metadata.get("graph_id")
+        graph_id = await _get_thread_graph_id(thread_id, user)
         if not graph_id:
             raise HTTPException(
                 400,
@@ -564,7 +581,7 @@ async def update_thread_state(
         if request.checkpoint_id:
             config["configurable"]["checkpoint_id"] = request.checkpoint_id
         if request.checkpoint:
-            config["configurable"].update(strip_pinned_config_keys(request.checkpoint))
+            config["configurable"].update(checkpoint_coordinates(request.checkpoint))
         if request.checkpoint_ns:
             config["configurable"]["checkpoint_ns"] = request.checkpoint_ns
 
@@ -614,7 +631,7 @@ async def update_thread_state(
 
                 # Re-materialize the thread's state onto the thread row so
                 # /threads/search projects the new state (best-effort).
-                await _materialize_thread_state_row(agent, thread_id, user, session)
+                await _materialize_thread_state_row(agent, thread_id, user)
 
                 # Extract checkpoint info from the updated config
                 # aupdate_state returns the updated config dict
@@ -663,7 +680,6 @@ async def get_thread_state_at_checkpoint(
     subgraphs: bool | None = Query(False, description="Include states from subgraphs"),
     checkpoint_ns: str | None = Query(None, description="Checkpoint namespace to scope lookup"),
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> ThreadState:
     """Get the thread state at a specific checkpoint.
 
@@ -671,13 +687,7 @@ async def get_thread_state_at_checkpoint(
     execution history. Returns 404 if the checkpoint does not exist.
     """
     try:
-        stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-        thread = await session.scalar(stmt)
-        if not thread:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
-
-        thread_metadata = thread.metadata_json or {}
-        graph_id = thread_metadata.get("graph_id")
+        graph_id = await _get_thread_graph_id(thread_id, user)
         if not graph_id:
             raise HTTPException(404, f"Thread '{thread_id}' has no associated graph")
 
@@ -742,7 +752,6 @@ async def get_thread_state_at_checkpoint_post(
     thread_id: str,
     request: ThreadCheckpointPostRequest,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> ThreadState:
     """Get the thread state at a specific checkpoint (POST variant).
 
@@ -763,7 +772,6 @@ async def get_thread_state_at_checkpoint_post(
         subgraphs,
         checkpoint_ns,
         user,
-        session,
     )
     return output
 
@@ -773,7 +781,6 @@ async def get_thread_history_post(
     thread_id: str,
     request: ThreadHistoryRequest,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> list[ThreadState]:
     """Get the checkpoint history for a thread (POST variant).
 
@@ -791,13 +798,7 @@ async def get_thread_history_post(
         subgraphs = bool(request.subgraphs) if request.subgraphs is not None else False
         checkpoint_ns = request.checkpoint_ns
 
-        stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-        thread = await session.scalar(stmt)
-        if not thread:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
-
-        thread_metadata = thread.metadata_json or {}
-        graph_id = thread_metadata.get("graph_id")
+        graph_id = await _get_thread_graph_id(thread_id, user)
         if not graph_id:
             logger.info(f"history POST: no graph_id set for thread {thread_id}")
             return []
@@ -811,7 +812,7 @@ async def get_thread_history_post(
 
         config: dict[str, Any] = create_thread_config(thread_id, user)
         if checkpoint:
-            cfg_cp = strip_pinned_config_keys(checkpoint)
+            cfg_cp = checkpoint_coordinates(checkpoint)
             if checkpoint_ns is not None:
                 cfg_cp.setdefault("checkpoint_ns", checkpoint_ns)
             config["configurable"].update(cfg_cp)
@@ -835,7 +836,8 @@ async def get_thread_history_post(
             "before": before_config,
         }
         if metadata is not None:
-            kwargs["metadata"] = metadata
+            # LangGraph names the checkpoint-metadata filter `filter`.
+            kwargs["filter"] = metadata
 
         async with langgraph_service.get_graph(
             graph_id,
@@ -876,7 +878,6 @@ async def get_thread_history_get(
     checkpoint_ns: str | None = Query(None, description="Checkpoint namespace"),
     metadata: str | None = Query(None, description="JSON-encoded metadata filter"),
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> list[ThreadState]:
     """Get the checkpoint history for a thread.
 
@@ -899,7 +900,7 @@ async def get_thread_history_get(
         subgraphs=subgraphs,
         checkpoint_ns=checkpoint_ns,
     )
-    return await get_thread_history_post(thread_id, req, user, session)
+    return await get_thread_history_post(thread_id, req, user)
 
 
 @router.delete(
@@ -949,6 +950,7 @@ async def delete_thread(
         logger.info(f"Cancelling {len(active_runs_list)} active runs for thread {thread_id}")
         for run in active_runs_list:
             run_id = run.run_id
+            await interrupt_run_before_delete(run)
             await streaming_service.cancel_run(run_id)
             task = active_runs.pop(run_id, None)
             if task and not task.done():
@@ -968,24 +970,45 @@ async def delete_thread(
 
 @router.post("/threads/prune", response_model=ThreadPruneResponse)
 async def prune_threads(
+    request: ThreadPruneRequest | None = Body(None),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> ThreadPruneResponse:
-    """Immediately apply TTL policies to the caller's expired threads.
+    """Prune threads by ID, or apply TTL policies to the caller's expired threads.
 
-    Threads whose TTL has expired are deleted (strategy `delete`) or have
-    their checkpoint history compacted (strategy `keep_latest`). Threads with
-    active runs are skipped and handled once their runs settle.
+    With a body, each listed thread is deleted (strategy `delete`) or has its
+    checkpoint history compacted (strategy `keep_latest`). Without a body,
+    threads whose TTL has expired get their own TTL strategy. Threads with
+    active runs are skipped either way.
     """
     # Authorization check — pruning is a bulk threads.delete
     ctx = build_auth_context(user, "threads", "delete")
-    filters = await handle_event(ctx, {})
+    filters = await handle_event(ctx, {"thread_ids": request.thread_ids} if request else {})
     auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
 
-    deleted, pruned, skipped = await prune_expired_threads_for_user(
-        session, user_id=user.identity, auth_filter=auth_filter
+    if request is None:
+        deleted, pruned, skipped = await prune_expired_threads_for_user(
+            session, user_id=user.identity, auth_filter=auth_filter
+        )
+        return ThreadPruneResponse(pruned_count=deleted + pruned, deleted=deleted, pruned=pruned, skipped=skipped)
+
+    if request.strategy == "delete" and not delete_strategy_allowed():
+        raise HTTPException(
+            422,
+            "Pruning with strategy 'delete' is disabled on this server "
+            "(AEGRA_THREAD_TTL_ALLOW_DELETE is false); use 'keep_latest'",
+        )
+
+    count = await prune_threads_by_id(
+        session,
+        thread_ids=request.thread_ids,
+        strategy=request.strategy,
+        user_id=user.identity,
+        auth_filter=auth_filter,
     )
-    return ThreadPruneResponse(deleted=deleted, pruned=pruned, skipped=skipped)
+    if request.strategy == "delete":
+        return ThreadPruneResponse(pruned_count=count, deleted=count)
+    return ThreadPruneResponse(pruned_count=count, pruned=count)
 
 
 # response_model stays None: /threads/search projects arbitrary shapes via
