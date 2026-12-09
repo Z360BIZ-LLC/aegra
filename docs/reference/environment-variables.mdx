@@ -14,9 +14,10 @@ cp .env.example .env
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PROJECT_NAME` | `Aegra` | Application name |
-| `VERSION` | `0.10.6` | Application version |
+| `VERSION` | `0.13.3` | Application version |
 | `DEBUG` | `false` | Enable debug mode |
-| `AEGRA_CONFIG` | `aegra.json` | Path to the configuration file |
+| `AEGRA_CONFIG` | `aegra.json` | Path to the configuration file. Any other name must exist, or the server does not start |
+| `AEGRA_CONTAINER_RUNTIME` | unset | Container CLI for `aegra dev`, `aegra up`, and `aegra down`: `docker` or `podman`. Unset prefers a running Docker daemon, then Podman if it is installed, then Docker if it is installed but stopped. `aegra down` first targets runtimes that still have the project's containers. |
 | `MAX_SEARCH_LIMIT` | `1000` | Max `limit` for `POST /threads/search` and `POST /store/items/search`. Omitted or null `limit` uses `min(20, MAX_SEARCH_LIMIT)`. Default cap matches LangGraph Platform threads.search (`1..1000`). |
 
 ## Database
@@ -74,7 +75,7 @@ POSTGRES_USER=user
 | `POSTGRES_DB` | `aegra` | Database name |
 | `POSTGRES_HOST` | `localhost` | Database host |
 | `POSTGRES_PASSWORD` | `password` | Database password |
-| `POSTGRES_PORT` | `5432` | Database port |
+| `POSTGRES_PORT` | `5432` | Port for direct connections and Docker's host mapping; the Compose API container always connects on internal port `5432` |
 | `POSTGRES_USER` | `user` | Database user |
 | `DB_ECHO_LOG` | `false` | Log all SQL statements |
 
@@ -101,7 +102,7 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AUTH_TYPE` | `noop` | Authentication mode: `noop` (no auth) or `custom` |
+| `AUTH_TYPE` | `noop` | Authentication mode: `noop` (no auth) or `custom`. `custom` without `auth.path`, or any other value, stops the server at startup |
 
 ## Logging
 
@@ -141,11 +142,13 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 | `N_JOBS_PER_WORKER` | `10` | Maximum concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Maximum execution time per run (seconds) |
 | `BG_JOB_MAX_RETRIES` | `3` | Maximum retry attempts before a crashed run is permanently failed |
-| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it |
+| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
 | `LEASE_DURATION_SECONDS` | `30` | Lease TTL before a crashed run is reclaimed |
 | `HEARTBEAT_INTERVAL_SECONDS` | `10` | How often workers extend their lease |
 | `REAPER_INTERVAL_SECONDS` | `15` | How often the reaper scans for expired leases |
 | `POSTGRES_POLL_INTERVAL_SECONDS` | `5` | Fallback poll interval when Redis is unavailable |
+| `BLPOP_TIMEOUT_SECONDS` | `5` | Server-side block time of each job-queue `BLPOP`. Must be positive (`0` would block forever) |
+| `BLOCKING_SOCKET_TIMEOUT_SECONDS` | `15.0` | Read timeout of the dedicated Redis connections that issue `BLPOP`. Must exceed `BLPOP_TIMEOUT_SECONDS` by at least 5s, or a job popped at the end of the block can be lost. Takes precedence over a `socket_timeout` in `REDIS_URL` |
 | `WORKER_DRAIN_TIMEOUT` | `30.0` | Graceful shutdown wait time (seconds) |
 
 Total capacity per instance = `WORKER_COUNT` x `N_JOBS_PER_WORKER` (default: 30 concurrent runs).
@@ -218,6 +221,30 @@ AEGRA_THREAD_TTL='{"strategy": "keep_latest", "default_ttl": 1440, "sweep_interv
 |----------|---------|-------------|
 | `AEGRA_WEBHOOK_COMPACT_GRAPHS` | `deep_agent` | Comma-separated graph ids whose completion webhook sends a compact `values`: `surface`, `surface_metadata`, `reasoning`, `__interrupt__`, and every message reduced to its `id`, `type`, `additional_kwargs.created_at`, `usage_metadata` and `response_metadata` (`model_name`, `reasoning_effort`, `token_usage`). Other graphs send the full final state. Set it empty to send the full state for every graph |
 
+## Checkpoint durability
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AEGRA_CHECKPOINT_DURABILITY` | — | Default checkpoint durability for runs that do not set one: `sync`, `async`, or `exit`. Wins over `checkpointer.durability` in `aegra.json`; a run's own `durability` wins over both. When unset, `checkpointer.durability` applies, and LangGraph's default (`async`) only if that is unset too |
+
+```bash
+# Write one checkpoint per run instead of one per step
+AEGRA_CHECKPOINT_DURABILITY=exit
+```
+
+An invalid value stops the server at startup. See [checkpoint durability](/guides/threads-and-state#checkpoint-durability) for the trade-offs.
+
+## Webhook headers
+
+Webhooks have no environment variables of their own; they are configured in the [`webhooks`](/reference/configuration#webhooks) block of `aegra.json`. Header values there can read secrets from the environment, but only variables whose names start with `webhooks.env_prefix` (default `LG_WEBHOOK_`):
+
+```bash
+# Referenced from aegra.json as "Authorization": "Bearer ${{ env.LG_WEBHOOK_TOKEN }}"
+LG_WEBHOOK_TOKEN=change-me
+```
+
+A referenced variable that is not set stops the server at startup. See [webhooks](/guides/webhooks#secure-the-receiver).
+
 ## Prometheus metrics
 
 | Variable | Default | Description |
@@ -233,6 +260,7 @@ When enabled, a `/metrics` endpoint serves standard HTTP request metrics (reques
 | `OTEL_SERVICE_NAME` | `aegra-backend` | Service name for traces |
 | `OTEL_TARGETS` | `""` | Comma-separated list: `LANGFUSE`, `PHOENIX`, `GENERIC` |
 | `OTEL_CONSOLE_EXPORT` | `false` | Log traces to console |
+| `OTEL_TRACE_ID_FROM_RUN_ID` | `true` | Seed OTEL `trace_id` from `run_id` (auto-disabled for ratio samplers) |
 
 ### Langfuse
 

@@ -4,9 +4,9 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from aegra_api.models.runs import MultitaskStrategy
+from aegra_api.models.runs import Durability, MultitaskStrategy
 from aegra_api.settings import settings
 
 # Field length caps. Keep these conservative; cron metadata is small by nature.
@@ -22,8 +22,8 @@ OnRunCompleted = Literal["delete", "keep"]
 def _validate_webhook_url(value: str | None) -> str | None:
     """Reject malformed or non-http(s) webhook URLs at the API boundary.
 
-    The cron record stores ``webhook`` verbatim. When a future runtime wires
-    webhook delivery this is the SSRF entry point, so we constrain it now.
+    The cron record stores ``webhook`` verbatim and every fired run calls it.
+    The server's webhooks.url policy is applied on top, in CronService.
     """
     if value is None:
         return None
@@ -64,13 +64,15 @@ class CronCreate(BaseModel):
     stream_mode: str | list[str] | None = None
     stream_subgraphs: bool | None = None
     timezone: str | None = Field(None, max_length=_TIMEZONE_MAX_LEN)
-    # NOTE: checkpoint_during, stream_resumable, and durability are NOT exposed
-    # here because RunCreate has no matching fields yet. Accepting them silently
-    # drops the value at firing time. Re-add once those land on RunCreate.
+    durability: Durability | None = None
+    checkpoint_during: bool | None = None
+    # NOTE: stream_resumable is NOT exposed here because RunCreate has no matching
+    # field yet. Accepting it silently drops the value at firing time.
+
+    _check_webhook = field_validator("webhook")(_validate_webhook_url)
 
     @model_validator(mode="after")
     def _check(self) -> "CronCreate":
-        self.webhook = _validate_webhook_url(self.webhook)
         if isinstance(self.stream_mode, str) and len(self.stream_mode) > _STREAM_MODE_MAX_LEN:
             raise ValueError("stream_mode is too long")
         if self.end_time is not None:
@@ -120,12 +122,15 @@ class CronUpdate(BaseModel):
     stream_mode: str | list[str] | None = None
     stream_subgraphs: bool | None = None
     timezone: str | None = Field(None, max_length=_TIMEZONE_MAX_LEN)
-    # See CronCreate: checkpoint_during/stream_resumable/durability omitted
-    # until RunCreate gains matching fields.
+    durability: Durability | None = None
+    # See CronCreate: stream_resumable omitted until RunCreate gains a matching field.
+
+    # A field validator, unlike assigning in _check, keeps "webhook" out of model_fields_set when it
+    # was omitted, so update_cron can tell an omitted webhook from an explicit null that removes it.
+    _check_webhook = field_validator("webhook")(_validate_webhook_url)
 
     @model_validator(mode="after")
     def _check(self) -> "CronUpdate":
-        self.webhook = _validate_webhook_url(self.webhook)
         if isinstance(self.stream_mode, str) and len(self.stream_mode) > _STREAM_MODE_MAX_LEN:
             raise ValueError("stream_mode is too long")
         if self.end_time is not None:
@@ -142,6 +147,7 @@ class CronSearchRequest(BaseModel):
 
     assistant_id: str | None = None
     thread_id: str | None = None
+    metadata: dict[str, Any] | None = None
     enabled: bool | None = None
     limit: int = Field(10, ge=1, le=1000)
     offset: int = Field(0, ge=0)
@@ -154,3 +160,4 @@ class CronCountRequest(BaseModel):
 
     assistant_id: str | None = None
     thread_id: str | None = None
+    metadata: dict[str, Any] | None = None

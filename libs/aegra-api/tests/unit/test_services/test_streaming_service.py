@@ -697,3 +697,13 @@ class TestStreamingService:
         assert events[0].startswith("event: end")
         assert '{"status":"success"}' in events[0]
         convert.assert_not_called()
+
+    async def test_cleanup_run_drops_the_event_counter(self) -> None:
+        """The counter dict is global and unbounded; a finished run must leave no entry."""
+        service = StreamingService()
+        service.event_counters["run-123"] = 7
+
+        with patch("aegra_api.services.streaming_service.broker_manager"):
+            await service.cleanup_run("run-123")
+
+        assert "run-123" not in service.event_counters

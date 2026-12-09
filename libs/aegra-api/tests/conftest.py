@@ -4,11 +4,17 @@ This file contains shared fixtures and configuration that are available
 to all tests across the test suite.
 """
 
+import ipaddress
+from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from httpx import HTTPStatusError
 
+from aegra_api.config import AuthConfig, _resolve_config_path, load_auth_config
+from aegra_api.core import auth_middleware
+from aegra_api.services import webhook_policy
 from tests.fixtures.auth import DummyUser
 from tests.fixtures.clients import (
     create_test_app,
@@ -133,6 +139,48 @@ def clear_auth_cache():
     get_auth_backend.cache_clear()
     yield
     get_auth_backend.cache_clear()
+
+
+# The fork's aegra.json names agent-layer's auth file, which this repo doesn't have.
+REPO_AEGRA_JSON = (Path(__file__).resolve().parents[3] / "aegra.json").resolve()
+
+
+@pytest.fixture(autouse=True)
+def isolated_auth_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read the repo's own aegra.json as having no ``auth``; any other config file loads as written."""
+
+    def _load_auth_config() -> AuthConfig | None:
+        path = _resolve_config_path()
+        if path is not None and path.resolve() == REPO_AEGRA_JSON:
+            return None
+        return load_auth_config()
+
+    monkeypatch.setattr(auth_middleware, "load_auth_config", _load_auth_config)
+
+
+# Public and outside every blocked range; what the offline resolver answers for any host.
+WEBHOOK_TEST_ADDRESS = ipaddress.ip_address("93.184.215.14")
+
+
+@pytest.fixture(autouse=True)
+def isolated_webhook_policy(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Start every test with no ``webhooks`` config and offline DNS.
+
+    The repo's aegra.json must not leak into the policy under test, and webhook
+    validation must not depend on the network. Tests override either as needed.
+    """
+
+    async def _resolve_offline(host: str, port: int) -> list[webhook_policy.IPAddress]:
+        return [WEBHOOK_TEST_ADDRESS]
+
+    monkeypatch.setattr(webhook_policy, "load_webhooks_config", lambda: None)
+    monkeypatch.setattr(webhook_policy, "load_http_config", lambda: None)
+    monkeypatch.setattr(webhook_policy, "_resolve", _resolve_offline)
+    webhook_policy.get_webhook_settings.cache_clear()
+    webhook_policy.webhooks_enabled.cache_clear()
+    yield
+    webhook_policy.get_webhook_settings.cache_clear()
+    webhook_policy.webhooks_enabled.cache_clear()
 
 
 # --- AUTO-SKIP GEO-BLOCK FAILURES ---

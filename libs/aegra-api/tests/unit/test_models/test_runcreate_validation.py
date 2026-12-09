@@ -1,11 +1,15 @@
 """Tests for RunCreate model validation."""
 
 from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
 
 from aegra_api.models.runs import Run, RunCreate
+
+_CHECKPOINT_ID = "1ef4f797-8335-6428-8001-8a1503f9b875"
 
 
 class TestRunCreateValidation:
@@ -82,6 +86,48 @@ class TestRunCreateValidation:
         )
 
         assert run.multitask_strategy == "enqueue"
+
+    def test_top_level_checkpoint_id_counts_as_a_checkpoint(self) -> None:
+        run_create = RunCreate(assistant_id="agent", checkpoint_id=_CHECKPOINT_ID)
+
+        assert run_create.checkpoint_id == UUID(_CHECKPOINT_ID)
+        assert run_create.input is None
+
+    @pytest.mark.parametrize("checkpoint_id", ["", "not-a-uuid", 123, ["a"]])
+    def test_rejects_malformed_checkpoint_id(self, checkpoint_id: Any) -> None:
+        with pytest.raises(ValidationError):
+            RunCreate(assistant_id="agent", input={"x": 1}, checkpoint_id=checkpoint_id)
+
+
+class TestRunCreateDurability:
+    """``durability`` and its deprecated ``checkpoint_during`` alias are declared, not dropped."""
+
+    def test_defaults_leave_both_unset(self) -> None:
+        run_create = RunCreate(assistant_id="agent", input={"x": 1})
+
+        assert run_create.durability is None
+        assert run_create.checkpoint_during is None
+
+    @pytest.mark.parametrize("mode", ["sync", "async", "exit"])
+    def test_accepts_every_langgraph_mode(self, mode: str) -> None:
+        run_create = RunCreate(assistant_id="agent", input={"x": 1}, durability=mode)
+
+        assert run_create.durability == mode
+
+    @pytest.mark.parametrize("mode", ["", "SYNC", "eventual", 1, True])
+    def test_rejects_unknown_mode(self, mode: Any) -> None:
+        with pytest.raises(ValidationError, match="durability"):
+            RunCreate(assistant_id="agent", input={"x": 1}, durability=mode)
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_accepts_checkpoint_during_bool(self, value: bool) -> None:
+        run_create = RunCreate(assistant_id="agent", input={"x": 1}, checkpoint_during=value)
+
+        assert run_create.checkpoint_during is value
+
+    def test_rejects_non_bool_checkpoint_during(self) -> None:
+        with pytest.raises(ValidationError, match="checkpoint_during"):
+            RunCreate(assistant_id="agent", input={"x": 1}, checkpoint_during="sometimes")
 
 
 class TestRunCreateMetadataValidation:
@@ -163,3 +209,25 @@ class TestRunCreateMetadataValidation:
         """Boundary: exactly 512 chars is allowed."""
         run_create = RunCreate(**self._payload(metadata={"k": "v" * 512}))
         assert len(run_create.metadata["k"]) == 512
+
+
+class TestRunCreateWebhook:
+    """``webhook`` is a declared field; the URL policy runs when the run is prepared."""
+
+    def test_accepts_a_webhook_url(self) -> None:
+        run_create = RunCreate(assistant_id="agent", input={"x": 1}, webhook="https://hooks.example.com/runs?t=1")
+
+        assert run_create.webhook == "https://hooks.example.com/runs?t=1"
+
+    def test_defaults_to_no_webhook(self) -> None:
+        assert RunCreate(assistant_id="agent", input={"x": 1}).webhook is None
+
+    def test_rejects_non_string_webhook(self) -> None:
+        with pytest.raises(ValidationError, match="webhook"):
+            RunCreate(assistant_id="agent", input={"x": 1}, webhook={"url": "https://hooks.example.com"})
+
+    def test_the_sdk_webhook_key_is_not_dropped(self) -> None:
+        """The SDK sends ``webhook`` in the body; it must survive into the dumped request."""
+        body = {"assistant_id": "agent", "input": {"x": 1}, "webhook": "https://hooks.example.com/runs"}
+
+        assert RunCreate.model_validate(body).model_dump()["webhook"] == "https://hooks.example.com/runs"

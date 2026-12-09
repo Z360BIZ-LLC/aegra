@@ -123,7 +123,10 @@ class LocalExecutor(BaseExecutor):
             return outcome
 
     async def wait_for_completion(self, run_id: str, *, timeout: float = 300.0) -> None:
-        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        """Raises TimeoutError past *timeout*, so callers can tell a slow run from a finished one."""
+        # Shielded: the run outlives a caller that stops waiting. A queued run has
+        # no task yet, so poll until it starts or turns terminal.
+        with contextlib.suppress(asyncio.CancelledError):
             async with asyncio.timeout(timeout):
                 while True:
                     task = active_runs.get(run_id)

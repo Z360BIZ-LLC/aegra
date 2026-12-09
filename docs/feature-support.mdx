@@ -29,7 +29,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Thread CRUD | Supported | Create, read, update, delete, and search threads. |
 | State persistence | Supported | PostgreSQL checkpoints via LangGraph. |
 | Thread state inspection | Supported | Get current state, values, and next nodes for any thread. |
-| Thread history | Supported | Full checkpoint history with replay capability. |
+| Thread history | Supported | Full checkpoint history with replay capability and metadata filtering. |
 
 ### Runs and execution
 
@@ -39,11 +39,14 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Streaming (7 SSE modes) | Supported | values, updates, messages, messages-tuple, custom, events, and debug. |
 | SSE reconnection | Supported | Resume interrupted streams from where they left off. |
 | Sync wait | Supported | Block until run completes and return final output. |
+| List runs with `select` | Supported | `GET /threads/{thread_id}/runs` filters by `status`, pages with `limit`/`offset`, and returns only the fields named in `select`. Leave `output` out of `select` to list long threads cheaply. `select` takes the fields of Aegra's `Run` (`run_id`, `status`, `input`, `output`, `config`, `context`, ...); `metadata`, `kwargs` and `multitask_strategy` are not `Run` fields here and return `422`. |
 | Subgraph streaming | Supported | Stream events from nested subgraphs. |
 | Stateless runs | Supported | Execute without persisting thread state. |
 | Enqueue multitask strategy | Supported | The default for stateful runs. Executes one run per thread in durable FIFO order. |
 | Reject / interrupt / rollback strategies | Not yet planned | Accepted for protocol compatibility but do not yet alter scheduling behavior. Use `enqueue`. |
-| Cron / scheduled jobs | Supported | Trigger runs on a schedule. Standard and seconds-level cron expressions. IANA timezone support. |
+| Checkpoint durability | Supported | `durability` (`sync`, `async`, `exit`) per run or cron, deprecated `checkpoint_during` alias, server default via `checkpointer.durability` or `AEGRA_CHECKPOINT_DURABILITY`. |
+| Cron / scheduled jobs | Supported | Create, read, update, delete, search, and count scheduled jobs, including metadata filtering. Standard and seconds-level cron expressions. IANA timezone support. |
+| Webhooks | Supported (fork) | A run's `webhook` is delivered by the fork's signed run-completion callback (compact `values` for `AEGRA_WEBHOOK_COMPACT_GRAPHS`). Upstream's LangGraph-style delivery and `webhooks` config block are present but dormant on this fork. |
 
 ### Scaling and reliability
 
@@ -53,6 +56,8 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Concurrent execution | Supported | Up to `N_JOBS_PER_WORKER` (default 10) concurrent runs per worker. |
 | Lease-based crash recovery | Supported | Automatic re-execution of runs from crashed workers via checkpoint resumption. |
 | Cross-instance cancel | Supported | Cancel propagates via Redis pub/sub to any instance. |
+| Bulk cancel | Supported | `POST /runs/cancel` by status or by thread and run ids; SDK `cancel_many`. |
+| Cancel with `action=rollback` | Coming soon | Both cancel routes accept `interrupt` and `cancel`; `rollback` (cancel, then delete the run and its checkpoints) returns `422` until it lands. |
 | Job timeout | Supported | Configurable max execution time (default 1 hour). |
 | Postgres fallback | Supported | Workers fall back to DB polling when Redis is unavailable. |
 | Multi-instance SSE | Supported | SSE streams work across instances via Redis broker. |
@@ -64,6 +69,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Interrupt before / after | Supported | Pause execution at specific nodes. |
 | User approval gates | Supported | Resume or reject interrupted runs. |
 | State editing | Supported | Modify thread state before resuming. |
+| Resume with `update` / `goto` | Supported | `input.respond` folds a state update or directed jump into the resume, one checkpoint. Also available as `command` on v1 run creation. |
 
 ### Storage
 
@@ -103,7 +109,8 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 
 | Feature | Status | Notes |
 |:--|:--|:--|
-| Docker / Docker Compose | Supported | `aegra up` or `docker compose up`. |
+| Docker / Docker Compose | Supported | `aegra up` or `docker compose up`. Docker is the default local runtime. |
+| Podman | Supported | Local Compose through `podman compose` for `aegra dev`, `aegra up`, and `aegra down`. Set `AEGRA_CONTAINER_RUNTIME=podman` to choose it directly. With the variable unset, it is used when Docker is not running and Podman is installed. |
 | PaaS deployment | Supported | Railway, Render, Fly.io — any platform that runs Docker. |
 | Kubernetes | Supported | Helm chart or raw manifests. |
 | Dev server with hot reload | Supported | `aegra dev` with auto-reload and managed PostgreSQL. |
@@ -123,7 +130,6 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 |:--|:--|:--|
 | RemoteGraph | Not yet planned | Call remote graphs as local subgraphs. |
 | Encryption at rest | Not yet planned | Database-level encryption. Use Postgres TDE or volume encryption. |
-| Webhook callbacks | Not yet planned | Notify external services on run completion. |
 | Rate limiting | Not yet planned | Per-user or per-key request throttling. |
 | Multi-org workspaces | Not yet planned | Tenant isolation within a single deployment. |
 
