@@ -20,7 +20,7 @@ help:
 	@echo "  make e2e-auth      - Run auth E2E tests (JWT mock auth enabled)"
 	@echo "  make e2e-both      - Run E2E tests in both modes"
 	@echo "  make e2e-run-limits - Run per-org run-limit E2E tests (add REDIS=1 for worker mode)"
-	@echo "  make e2e-ttl-delta - Run thread-TTL keep_latest / DeltaChannel guard E2E tests"
+	@echo "  make e2e-ttl-delta - Run thread-TTL keep_latest / DeltaChannel guard E2E tests (COMPACT=1: with compaction)"
 	@echo "  make e2e-enqueue-both - Run enqueue FIFO E2E tests in local and worker modes"
 	@echo "  make clean         - Clean cache files"
 	@echo "  make run           - Run the server"
@@ -197,6 +197,7 @@ e2e-ttl-delta:
 	export SERVER_URL=http://127.0.0.1:$(TTL_DELTA_PORT); \
 	export AUTH_TYPE=noop BACKFILL_THREAD_STATE_ON_STARTUP=false; \
 	export REDIS_BROKER_ENABLED=false; \
+	export AEGRA_COMPACT_DELTA_THREADS=$(if $(COMPACT),true,false); \
 	uv run --package aegra-api uvicorn aegra_api.main:app \
 		--host 127.0.0.1 --port $(TTL_DELTA_PORT) > /tmp/aegra-ttl-delta.log 2>&1 & \
 	echo $$! > /tmp/aegra-ttl-delta.pid; \

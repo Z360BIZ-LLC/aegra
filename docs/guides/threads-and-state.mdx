@@ -349,19 +349,37 @@ A background sweep then applies each thread's policy:
 - `keep_latest` — checkpoint history is compacted down to the latest state; the
   thread stays usable and the TTL re-arms, so history is pruned periodically.
   Threads whose state uses a LangGraph `DeltaChannel` (Deep Agents uses one for
-  `messages` and `files`) are skipped for now, because their latest state is rebuilt
-  from older checkpoints. The skip is logged.
+  `messages` and `files`) are skipped unless `AEGRA_COMPACT_DELTA_THREADS` is on,
+  because their latest state is rebuilt from older checkpoints. The skip is logged.
 
 <Warning>
-`keep_latest` skips threads whose graph uses a LangGraph `DeltaChannel`. Such a
-channel stores a sentinel per step plus a `_DeltaSnapshot` blob every
+By default `keep_latest` skips threads whose graph uses a LangGraph `DeltaChannel`.
+Such a channel stores a sentinel per step plus a `_DeltaSnapshot` blob every
 `snapshot_frequency` updates, and its value is reconstructed by walking the
 parent chain back to that snapshot. Dropping the intermediate checkpoints severs
 the chain and the channel reconstructs as **empty, with no error raised** — so
 the sweep leaves those threads alone and counts them under `skipped`. If your
-agent is built on `deepagents`, its `messages` channel is a `DeltaChannel` and
-its threads will never be compacted.
+agent is built on `deepagents`, its `messages` channel is a `DeltaChannel`, and
+its threads are compacted only with `AEGRA_COMPACT_DELTA_THREADS`.
 </Warning>
+
+With `AEGRA_COMPACT_DELTA_THREADS=true`, `keep_latest` compacts every thread of a
+graph listed in `aegra.json`, `DeltaChannel` or not, down to its latest checkpoint:
+
+1. It stores a full `_DeltaSnapshot` of each delta channel on the latest
+   checkpoint, at the channel's current version, so reading it needs no ancestor.
+2. In the same transaction it deletes every other checkpoint, write and blob of
+   the thread, subgraph namespaces included, and clears the latest checkpoint's parent.
+3. It reads the state back inside that transaction and commits only if it is
+   identical to the state before; otherwise it rolls back.
+
+Threads stopped mid-step (waiting on an interrupt, or after an error) are left
+alone, as are threads of graphs no longer in `aegra.json` (those go to the
+checkpointer's own prune). Outcomes are counted in
+`aegra_thread_ttl_swept_threads_total`: `compacted`, `skipped_interrupted`,
+`skipped_active` (a checkpoint was saved meanwhile), `verify_failed` and `error`.
+Only the latest checkpoint is kept, so `/threads/{id}/history` returns one entry
+and older checkpoints can no longer be resumed or forked.
 
 Individual threads can override the default at creation:
 
@@ -401,8 +419,8 @@ print(result["pruned_count"])  # 1
 ```
 
 IDs the caller cannot see, threads with pending, running or just-created runs, and
-`keep_latest` on `DeltaChannel` threads are skipped and not counted in
-`pruned_count`.
+`keep_latest` on `DeltaChannel` threads (without `AEGRA_COMPACT_DELTA_THREADS`) are
+skipped and not counted in `pruned_count`.
 
 ## Thread metadata
 

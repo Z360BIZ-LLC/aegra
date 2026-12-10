@@ -33,13 +33,26 @@ THREAD_TTL_SWEPT = prometheus_client.Counter(
     "aegra_thread_ttl_swept_threads_total",
     "Threads processed by the TTL sweep or POST /threads/prune, by outcome: "
     "deleted (strategy=delete, thread removed), pruned (strategy=keep_latest, "
-    "history compacted), skipped_delta (keep_latest declined: the thread uses a "
-    "DeltaChannel and pruning would reconstruct it empty), error (item failed "
-    "and will be retried next tick).",
+    "history pruned by the checkpointer), skipped_delta (keep_latest declined: the "
+    "thread uses a DeltaChannel and pruning would reconstruct it empty), compacted "
+    "(AEGRA_COMPACT_DELTA_THREADS: only the latest checkpoint kept, delta channels "
+    "snapshotted), skipped_interrupted (left alone: stopped mid-step), skipped_active "
+    "(left alone: a checkpoint was saved during compaction), verify_failed (rolled "
+    "back: the state read back differed), error (item failed and will be retried "
+    "next tick).",
     labelnames=["outcome"],
 )
 
-for _outcome in ("deleted", "pruned", "skipped_delta", "error"):
+for _outcome in (
+    "deleted",
+    "pruned",
+    "skipped_delta",
+    "compacted",
+    "skipped_interrupted",
+    "skipped_active",
+    "verify_failed",
+    "error",
+):
     THREAD_TTL_SWEPT.labels(outcome=_outcome)
 
 

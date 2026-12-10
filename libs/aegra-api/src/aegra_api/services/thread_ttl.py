@@ -6,6 +6,8 @@ per-thread override). A background sweep claims expired rows with
 
 - ``delete``  — remove checkpoints then the thread row (cascades runs/crons).
 - ``keep_latest`` — prune checkpoint history, keep the latest state, re-arm.
+  With ``AEGRA_COMPACT_DELTA_THREADS`` a registered graph's threads are
+  compacted instead (``thread_compaction``), DeltaChannel threads included.
 
 The sweep never cancels runs: threads with pending/running runs are skipped
 and picked up on a later tick once their runs settle.
@@ -33,6 +35,8 @@ from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.threads import MAX_TTL_MINUTES
 from aegra_api.observability.metrics import THREAD_TTL_SWEPT
+from aegra_api.services.langgraph_service import get_langgraph_service
+from aegra_api.services.thread_compaction import compact_thread
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -113,21 +117,49 @@ async def _prune_checkpoint_history(thread_id: str) -> bool:
     return True
 
 
+class CompactionError(Exception):
+    """Compacting one thread failed; the sweep retries it on a later tick."""
+
+
+async def _keep_latest(thread_id: str, graph_id: str | None) -> str:
+    """Drop the thread's checkpoint history; return the outcome label.
+
+    Compaction needs the graph's channel specs, so a thread whose graph is no
+    longer registered goes to the checkpointer's prune, which skips it if it
+    uses a DeltaChannel.
+    """
+    service = get_langgraph_service() if settings.thread_ttl.AEGRA_COMPACT_DELTA_THREADS else None
+    if service is None or graph_id not in service.list_graphs():
+        return "pruned" if await _prune_checkpoint_history(thread_id) else "skipped_delta"
+    try:
+        async with service.get_graph(graph_id, access_context="threads.read") as graph:
+            return await compact_thread(graph, thread_id)
+    except (PsycopgError, OSError):
+        raise
+    except Exception as exc:
+        raise CompactionError(f"compacting thread {thread_id} failed") from exc
+
+
 async def _apply_strategy(
-    session: AsyncSession, *, thread_id: str, strategy: str, ttl_minutes: float, now: datetime
+    session: AsyncSession,
+    *,
+    thread_id: str,
+    strategy: str,
+    ttl_minutes: float,
+    now: datetime,
+    graph_id: str | None = None,
 ) -> str:
     """Apply one expired row's strategy inside the claim transaction; return the outcome label."""
     if strategy == "keep_latest":
-        pruned = await _prune_checkpoint_history(thread_id)
-        # Re-arm either way: a delta-backed thread stays claimed and re-armed so
-        # it is not re-examined every tick, and becomes prunable for free if a
-        # future langgraph makes intermediate checkpoints safe to drop.
+        outcome = await _keep_latest(thread_id, graph_id)
+        # Re-arm whatever the outcome: a skipped thread is not re-examined
+        # every tick, and is picked up again one TTL later.
         await session.execute(
             update(ThreadTTLORM)
             .where(ThreadTTLORM.thread_id == thread_id)
             .values(expires_at=now + timedelta(minutes=ttl_minutes))
         )
-        return "pruned" if pruned else "skipped_delta"
+        return outcome
 
     # Checkpoints first — ordering rationale from the delete_thread route: a
     # failure here leaves the thread row intact and retryable, never orphans.
@@ -143,7 +175,7 @@ def _expired_claim_stmt(
     user_id: str | None = None,
     auth_filter: ColumnElement[bool] | None = None,
     exclude_ids: Collection[str] = (),
-) -> Select[tuple[str, str, float]]:
+) -> Select[tuple[str, str, float, str | None]]:
     """Claim query for expired thread_ttl rows, locking thread_ttl AND thread.
 
     ``skip_locked`` partitions work across instances (and between the sweeper
@@ -162,7 +194,12 @@ def _expired_claim_stmt(
         .exists()
     )
     stmt = (
-        select(ThreadTTLORM.thread_id, ThreadTTLORM.strategy, ThreadTTLORM.ttl_minutes)
+        select(
+            ThreadTTLORM.thread_id,
+            ThreadTTLORM.strategy,
+            ThreadTTLORM.ttl_minutes,
+            ThreadORM.metadata_json["graph_id"].astext,
+        )
         .join(ThreadORM, ThreadORM.thread_id == ThreadTTLORM.thread_id)
         .where(
             ThreadTTLORM.expires_at <= now,
@@ -185,11 +222,12 @@ def _expired_claim_stmt(
 
 
 async def _process_expired_batch(
-    session: AsyncSession, stmt: Select[tuple[str, str, float]], now: datetime
+    session: AsyncSession, stmt: Select[tuple[str, str, float, str | None]], now: datetime
 ) -> tuple[int, int, int, int, list[str]]:
     """Claim and process one batch in a single transaction.
 
-    Returns (claimed, deleted, pruned, skipped, failed_ids). The thread-row
+    Returns (claimed, deleted, pruned, skipped, failed_ids); a compacted thread
+    counts as pruned, and any skipped_* or verify_failed outcome as skipped. The thread-row
     DELETE must run in the claim transaction: it cascades into the locked
     thread_ttl row, and a separate session would wait forever on a lock this
     transaction holds.
@@ -202,12 +240,12 @@ async def _process_expired_batch(
     pruned = 0
     skipped = 0
     failed_ids: list[str] = []
-    for thread_id, strategy, ttl_minutes in rows:
+    for thread_id, strategy, ttl_minutes, graph_id in rows:
         try:
             outcome = await _apply_strategy(
-                session, thread_id=thread_id, strategy=strategy, ttl_minutes=ttl_minutes, now=now
+                session, thread_id=thread_id, graph_id=graph_id, strategy=strategy, ttl_minutes=ttl_minutes, now=now
             )
-        except (PsycopgError, OSError):
+        except (PsycopgError, OSError, CompactionError):
             # Checkpointer-side failure on the other pool: this transaction is
             # untouched — skip the item, retry it on a later claim.
             THREAD_TTL_SWEPT.labels(outcome="error").inc()
@@ -216,10 +254,10 @@ async def _process_expired_batch(
             continue
         if outcome == "deleted":
             deleted += 1
-        elif outcome == "skipped_delta":
-            skipped += 1
-        else:
+        elif outcome in ("pruned", "compacted"):
             pruned += 1
+        else:
+            skipped += 1
         THREAD_TTL_SWEPT.labels(outcome=outcome).inc()
 
     await session.commit()
@@ -275,14 +313,15 @@ async def prune_threads_by_id(
         .where(RunORM.thread_id == ThreadORM.thread_id, RunORM.status.in_(("pending", "running")))
         .exists()
     )
-    stmt = select(ThreadORM.thread_id).where(
+    stmt = select(ThreadORM.thread_id, ThreadORM.metadata_json["graph_id"].astext).where(
         ThreadORM.thread_id.in_(thread_ids), ThreadORM.user_id == user_id, ~active_runs_exist
     )
     if auth_filter is not None:
         stmt = stmt.where(auth_filter)
     # SKIP LOCKED: a thread mid run-creation holds a key-share lock; waiting on it would
     # recheck active runs against a stale snapshot and cascade-delete the new run.
-    owned = list((await session.scalars(stmt.with_for_update(skip_locked=True, of=ThreadORM))).all())
+    claimed = (await session.execute(stmt.with_for_update(skip_locked=True, of=ThreadORM))).all()
+    owned = [thread_id for thread_id, _ in claimed]
 
     if strategy == "delete":
         await db_manager.get_checkpointer().aprune(owned, strategy="delete")
@@ -291,8 +330,8 @@ async def prune_threads_by_id(
         return len(owned)
 
     pruned = 0
-    for thread_id in owned:
-        pruned += await _prune_checkpoint_history(thread_id)
+    for thread_id, graph_id in claimed:
+        pruned += await _keep_latest(thread_id, graph_id) in ("pruned", "compacted")
     await session.commit()
     return pruned
 
@@ -378,7 +417,7 @@ class ThreadTTLSweeper:
                 claimed=claimed_total,
                 deleted=deleted_total,
                 pruned=pruned_total,
-                skipped_delta=skipped_total,
+                skipped=skipped_total,
             )
 
 
