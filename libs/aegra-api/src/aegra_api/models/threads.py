@@ -118,8 +118,8 @@ class ThreadPruneResponse(BaseModel):
     pruned: int = Field(0, description="Threads whose history was pruned (strategy 'keep_latest')")
     skipped: int = Field(
         0,
-        description="Expired threads left untouched because they use a DeltaChannel, "
-        "whose value cannot be reconstructed once intermediate checkpoints are dropped",
+        description="Expired threads left untouched: they use a DeltaChannel and compaction is off, "
+        "or compaction skipped them (stopped mid-step, changed meanwhile, or a failed verification)",
     )
 
 

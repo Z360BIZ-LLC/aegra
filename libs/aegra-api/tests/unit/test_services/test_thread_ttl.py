@@ -1,7 +1,8 @@
 """Unit tests for thread TTL config resolution and the expiry sweep."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -320,6 +321,134 @@ class TestKeepLatest:
         session.execute.assert_not_awaited()
 
 
+class TestCompaction:
+    """With AEGRA_COMPACT_DELTA_THREADS, keep_latest compacts a registered graph's threads."""
+
+    @pytest.fixture(autouse=True)
+    def _flag_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.thread_ttl, "AEGRA_COMPACT_DELTA_THREADS", True)
+
+    @staticmethod
+    def _service(graph: object) -> MagicMock:
+        @asynccontextmanager
+        async def get_graph(graph_id: str, **_: object) -> AsyncIterator[object]:
+            assert graph_id == "deep_agent"
+            yield graph
+
+        service = MagicMock()
+        service.list_graphs.return_value = {"deep_agent": "./agent.py:graph"}
+        service.get_graph = get_graph
+        return service
+
+    @pytest.mark.asyncio
+    async def test_compacts_a_registered_graph_thread_and_rearms(self) -> None:
+        graph = object()
+        compact = AsyncMock(return_value="compacted")
+        checkpointer = AsyncMock()
+        session = AsyncMock()
+
+        with (
+            patch("aegra_api.services.thread_ttl.get_langgraph_service", return_value=self._service(graph)),
+            patch("aegra_api.services.thread_ttl.compact_thread", compact),
+            patch("aegra_api.services.thread_ttl.db_manager", TestKeepLatest._db(checkpointer)),
+        ):
+            outcome = await _apply_strategy(
+                session,
+                thread_id="t-1",
+                graph_id="deep_agent",
+                strategy="keep_latest",
+                ttl_minutes=30.0,
+                now=datetime.now(UTC),
+            )
+
+        assert outcome == "compacted"
+        compact.assert_awaited_once_with(graph, "t-1")
+        checkpointer.aprune.assert_not_awaited()
+        TestKeepLatest._assert_rearmed(session)
+
+    @pytest.mark.asyncio
+    async def test_a_thread_of_an_unregistered_graph_goes_to_the_checkpointer_prune(self) -> None:
+        compact = AsyncMock()
+        checkpointer = AsyncMock()
+        checkpointer.aprune.side_effect = NotImplementedError("DeltaChannel")
+
+        with (
+            patch("aegra_api.services.thread_ttl.get_langgraph_service", return_value=self._service(object())),
+            patch("aegra_api.services.thread_ttl.compact_thread", compact),
+            patch("aegra_api.services.thread_ttl.db_manager", TestKeepLatest._db(checkpointer)),
+        ):
+            outcome = await _apply_strategy(
+                AsyncMock(),
+                thread_id="t-1",
+                graph_id="sales_agent",
+                strategy="keep_latest",
+                ttl_minutes=30.0,
+                now=datetime.now(UTC),
+            )
+
+        assert outcome == "skipped_delta"
+        compact.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_compaction_is_counted_and_retried_without_rearm(self) -> None:
+        claim_result = MagicMock()
+        claim_result.all.return_value = [("t-1", "keep_latest", 30.0, "deep_agent")]
+        session = AsyncMock()
+        session.execute.return_value = claim_result
+        compact = AsyncMock(side_effect=KeyError("messages"))
+
+        errors_before = _swept_count("error")
+        with (
+            patch("aegra_api.services.thread_ttl.get_langgraph_service", return_value=self._service(object())),
+            patch("aegra_api.services.thread_ttl.compact_thread", compact),
+        ):
+            claimed, deleted, pruned, skipped, failed_ids = await _process_expired_batch(
+                session, MagicMock(), datetime.now(UTC)
+            )
+
+        assert (claimed, pruned, skipped, failed_ids) == (1, 0, 0, ["t-1"])
+        assert _swept_count("error") == errors_before + 1
+        session.execute.assert_awaited_once()  # the claim, no re-arm
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["skipped_interrupted", "skipped_active", "verify_failed"])
+    async def test_a_thread_left_alone_counts_as_skipped(self, outcome: str) -> None:
+        claim_result = MagicMock()
+        claim_result.all.return_value = [("t-1", "keep_latest", 30.0, "deep_agent")]
+        session = AsyncMock()
+        session.execute.side_effect = [claim_result, MagicMock()]
+
+        swept_before = _swept_count(outcome)
+        with (
+            patch("aegra_api.services.thread_ttl.get_langgraph_service", return_value=self._service(object())),
+            patch("aegra_api.services.thread_ttl.compact_thread", AsyncMock(return_value=outcome)),
+        ):
+            claimed, deleted, pruned, skipped, failed_ids = await _process_expired_batch(
+                session, MagicMock(), datetime.now(UTC)
+            )
+
+        assert (claimed, pruned, skipped, failed_ids) == (1, 0, 1, [])
+        assert _swept_count(outcome) == swept_before + 1
+
+    @pytest.mark.asyncio
+    async def test_prune_by_id_counts_compacted_threads(self) -> None:
+        session = AsyncMock()
+        claimed = MagicMock()
+        claimed.all.return_value = [("t-1", "deep_agent"), ("t-2", "deep_agent")]
+        session.execute.return_value = claimed
+
+        with (
+            patch("aegra_api.services.thread_ttl.get_langgraph_service", return_value=self._service(object())),
+            patch(
+                "aegra_api.services.thread_ttl.compact_thread",
+                AsyncMock(side_effect=["compacted", "skipped_interrupted"]),
+            ),
+        ):
+            count = await prune_threads_by_id(session, thread_ids=["t-1", "t-2"], strategy="keep_latest", user_id="u-1")
+
+        assert count == 1
+
+
 class TestFailureIsolation:
     """A checkpointer failure skips the item without poisoning the batch."""
 
@@ -331,7 +460,7 @@ class TestFailureIsolation:
         db.get_checkpointer.return_value = checkpointer
 
         claim_result = MagicMock()
-        claim_result.all.return_value = [("t-1", "delete", 5.0), ("t-2", "delete", 5.0)]
+        claim_result.all.return_value = [("t-1", "delete", 5.0, None), ("t-2", "delete", 5.0, None)]
         session = AsyncMock()
         session.execute.side_effect = [claim_result, MagicMock()]
 
@@ -583,8 +712,8 @@ class TestPruneById:
     def _session(owned: list[str]) -> AsyncMock:
         session = AsyncMock()
         result = MagicMock()
-        result.all.return_value = owned
-        session.scalars.return_value = result
+        result.all.return_value = [(thread_id, None) for thread_id in owned]
+        session.execute.return_value = result
         return session
 
     @pytest.mark.asyncio
@@ -595,7 +724,7 @@ class TestPruneById:
         ):
             await prune_threads_by_id(session, thread_ids=["t-1"], strategy="delete", user_id="u-1")
 
-        sql = str(session.scalars.await_args.args[0].compile(dialect=postgresql.dialect()))
+        sql = str(session.execute.await_args_list[0].args[0].compile(dialect=postgresql.dialect()))
         assert "thread.user_id = " in sql
         assert "NOT (EXISTS" in sql
         assert "FOR UPDATE OF thread SKIP LOCKED" in sql
@@ -614,7 +743,7 @@ class TestPruneById:
 
         assert count == 2
         checkpointer.aprune.assert_awaited_once_with(["t-1", "t-2"], strategy="delete")
-        delete_sql = str(session.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+        delete_sql = str(session.execute.await_args_list[1].args[0].compile(dialect=postgresql.dialect()))
         assert delete_sql.startswith("DELETE FROM thread")
         session.commit.assert_awaited_once()
 
@@ -632,5 +761,5 @@ class TestPruneById:
             )
 
         assert count == 1
-        session.execute.assert_not_awaited()
+        session.execute.assert_awaited_once()  # the claim only
         session.commit.assert_awaited_once()

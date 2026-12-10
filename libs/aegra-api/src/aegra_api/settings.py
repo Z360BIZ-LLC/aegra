@@ -579,6 +579,11 @@ class ThreadTTLSettings(EnvBase):
     # so the trap is one typo wide. Defaults true, matching stock behaviour.
     AEGRA_THREAD_TTL_ALLOW_DELETE: bool = True
 
+    # keep_latest compacts every thread of a registered graph to its latest
+    # checkpoint, storing full values for its DeltaChannels first, instead of
+    # skipping DeltaChannel threads. Off: the checkpointer's aprune, as before.
+    AEGRA_COMPACT_DELTA_THREADS: bool = False
+
 
 class WebhookSettings(EnvBase):
     """Run completion webhook payload.
