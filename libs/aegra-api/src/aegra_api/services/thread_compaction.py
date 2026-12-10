@@ -11,17 +11,24 @@ So compaction first stores a full snapshot of each such channel on the latest
 checkpoint, then deletes everything else, and commits only if the state read
 back inside the same transaction equals the state before:
 
-1. Read the latest checkpoint and the value of every channel at it.
+1. Read the latest checkpoint, the value of every channel at it, and its
+   pending work: next tasks, their writes and errors, interrupts.
 2. Re-save that checkpoint through the saver's own ``aput`` with a
    ``_DeltaSnapshot`` for each delta channel it lacks a value for, at the
    channel's current version (no version bump, so no node sees a new write).
-3. Delete every other checkpoint, write and blob of the thread, child
-   namespaces included, and clear the head's parent.
-4. Re-read the state through the transaction; roll back on any difference.
+3. Delete every older root checkpoint and its writes and blobs, and every
+   per-call subgraph namespace (``node:task_id``) except those of the head's
+   pending tasks. Clear the head's parent.
+4. Re-read through the transaction; roll back on any difference.
 
-Threads stopped mid-step (waiting on an interrupt, or after an error) are left
-alone: resuming them needs the head's pending writes and possibly a subgraph's
-checkpoints.
+A thread waiting on an interrupt is left alone: answering it can need the
+subgraph checkpoints of the interrupted call. A thread that stopped after an
+error or a cancel is compacted: its pending tasks live on the head, their
+writes stay with it, and their subgraph namespaces are kept. Namespaces
+without a task id belong to ``checkpointer=True`` subgraphs, whose state
+outlives a call; they are kept too, as langgraph's own prune does. The head's
+parent becomes null, so ``/history`` returns one entry with no
+``parent_checkpoint``.
 
 ``achannels_from_checkpoint`` and ``_DeltaSnapshot`` are LangGraph internals
 (DeltaChannel is beta upstream). The DB tests in
@@ -42,6 +49,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.pregel import Pregel
 from langgraph.pregel._checkpoint import achannels_from_checkpoint
+from langgraph.types import StateSnapshot
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -57,15 +65,24 @@ ORDER BY checkpoint_id DESC
 LIMIT 1
 """
 
-# Everything but the root head: older root checkpoints and every child namespace.
+# Writes can commit before their checkpoint, so namespaces come from all three tables.
+_CHILD_NAMESPACES_SQL = """
+SELECT checkpoint_ns FROM checkpoints WHERE thread_id = %(thread_id)s AND checkpoint_ns <> ''
+UNION SELECT checkpoint_ns FROM checkpoint_writes WHERE thread_id = %(thread_id)s AND checkpoint_ns <> ''
+UNION SELECT checkpoint_ns FROM checkpoint_blobs WHERE thread_id = %(thread_id)s AND checkpoint_ns <> ''
+"""
+
+# Older root checkpoints, and the child namespaces being dropped.
 _DELETE_WRITES_SQL = """
 DELETE FROM checkpoint_writes
-WHERE thread_id = %(thread_id)s AND (checkpoint_ns <> '' OR checkpoint_id <> %(head)s)
+WHERE thread_id = %(thread_id)s
+AND ((checkpoint_ns = '' AND checkpoint_id <> %(head)s) OR checkpoint_ns = ANY(%(dropped)s))
 """
 
 _DELETE_CHECKPOINTS_SQL = """
 DELETE FROM checkpoints
-WHERE thread_id = %(thread_id)s AND (checkpoint_ns <> '' OR checkpoint_id <> %(head)s)
+WHERE thread_id = %(thread_id)s
+AND ((checkpoint_ns = '' AND checkpoint_id <> %(head)s) OR checkpoint_ns = ANY(%(dropped)s))
 """
 
 _CLEAR_HEAD_PARENT_SQL = """
@@ -86,10 +103,13 @@ _DELETE_BLOBS_SQL = """
 DELETE FROM checkpoint_blobs b
 WHERE b.thread_id = %(thread_id)s
 AND (
-    b.checkpoint_ns <> ''
-    OR NOT EXISTS (
-        SELECT 1 FROM jsonb_each_text(%(versions)s) AS v
-        WHERE v.key = b.channel AND v.value = b.version
+    b.checkpoint_ns = ANY(%(dropped)s)
+    OR (
+        b.checkpoint_ns = ''
+        AND NOT EXISTS (
+            SELECT 1 FROM jsonb_each_text(%(versions)s) AS v
+            WHERE v.key = b.channel AND v.value = b.version
+        )
     )
 )
 """
@@ -122,20 +142,27 @@ def _channels_to_snapshot(specs: Mapping[str, Any], checkpoint: Mapping[str, Any
     ]
 
 
-async def _read_channels(
-    specs: Mapping[str, Any], saver: AsyncPostgresSaver, thread_id: str
-) -> tuple[CheckpointTuple | None, dict[str, Any]]:
-    """The latest root checkpoint and every available channel value at it."""
+def _pending(state: StateSnapshot, head: CheckpointTuple) -> tuple[Any, ...]:
+    """What a resume or the next run starts from besides the channel values."""
+    tasks = [(t.id, t.name, t.path, repr(t.error), t.interrupts, t.result) for t in state.tasks]
+    return state.next, tasks, state.interrupts, head.pending_writes
+
+
+async def _read_thread(
+    graph: Pregel, saver: AsyncPostgresSaver, thread_id: str
+) -> tuple[CheckpointTuple | None, dict[str, Any], StateSnapshot | None]:
+    """The latest root checkpoint, every available channel value at it, and its state."""
     saved = await saver.aget_tuple(_root_config(thread_id))
     if saved is None:
-        return None, {}
-    channels, _ = await achannels_from_checkpoint(specs, saved.checkpoint, saver=saver, config=saved.config)
+        return None, {}, None
+    channels, _ = await achannels_from_checkpoint(graph.channels, saved.checkpoint, saver=saver, config=saved.config)
     values = {
         name: channel.get()
         for name, channel in channels.items()
         if isinstance(channel, BaseChannel) and channel.is_available()
     }
-    return saved, values
+    state = await graph.copy(update={"checkpointer": saver}).aget_state(_root_config(thread_id))
+    return saved, values, state
 
 
 async def compact_thread(graph: Pregel, thread_id: str) -> CompactionOutcome:
@@ -150,20 +177,18 @@ async def compact_thread(graph: Pregel, thread_id: str) -> CompactionOutcome:
         raise TypeError("compact_thread needs a graph with a pooled AsyncPostgresSaver")
     pool = saver.conn
 
-    state = await graph.aget_state(_root_config(thread_id))
-    if state.next or state.interrupts:
-        return "skipped_interrupted"
-
-    head, before = await _read_channels(graph.channels, saver, thread_id)
-    if head is None:
+    head, before, state = await _read_thread(graph, saver, thread_id)
+    if head is None or state is None:
         return "compacted"
+    if state.interrupts:
+        return "skipped_interrupted"
     head_id = head.checkpoint["id"]
 
     async with pool.connection() as conn:
         try:
             async with conn.transaction():
                 outcome = await _compact_in_transaction(
-                    conn, graph.channels, saver, thread_id=thread_id, head=head, before=before
+                    conn, graph, saver, thread_id=thread_id, head=head, before=before, state=state
                 )
         except _Rollback as rollback:
             if rollback.outcome == "verify_failed":
@@ -174,15 +199,16 @@ async def compact_thread(graph: Pregel, thread_id: str) -> CompactionOutcome:
 
 async def _compact_in_transaction(
     conn: AsyncConnection[Any],
-    specs: Mapping[str, Any],
+    graph: Pregel,
     saver: AsyncPostgresSaver,
     *,
     thread_id: str,
     head: CheckpointTuple,
     before: dict[str, Any],
+    state: StateSnapshot,
 ) -> CompactionOutcome:
+    specs = graph.channels
     head_id = head.checkpoint["id"]
-    params = {"thread_id": thread_id, "head": head_id}
     # One snapshot for every statement: rows a concurrent writer commits are
     # neither seen nor deleted, and a concurrent change to the head fails the
     # transaction instead of being overwritten.
@@ -213,6 +239,14 @@ async def _compact_in_transaction(
             _root_config(thread_id), checkpoint, head.metadata, {name: versions[name] for name in snapshot}
         )
 
+    namespaces = await (await conn.execute(_CHILD_NAMESPACES_SQL, {"thread_id": thread_id})).fetchall()
+    pending_tasks = [task.id for task in state.tasks]
+    dropped = [
+        row["checkpoint_ns"]
+        for row in namespaces
+        if ":" in row["checkpoint_ns"] and not any(task_id in row["checkpoint_ns"] for task_id in pending_tasks)
+    ]
+    params = {"thread_id": thread_id, "head": head_id, "dropped": dropped}
     writes = await conn.execute(_DELETE_WRITES_SQL, params)
     checkpoints = await conn.execute(_DELETE_CHECKPOINTS_SQL, params)
     await conn.execute(_CLEAR_HEAD_PARENT_SQL, params)
@@ -220,8 +254,14 @@ async def _compact_in_transaction(
         _DELETE_BLOBS_SQL, {**params, "versions": Jsonb({k: str(v) for k, v in versions.items()})}
     )
 
-    after_head, after = await _read_channels(specs, tx_saver, thread_id)
-    if after_head is None or after_head.checkpoint["id"] != head_id or after != before:
+    after_head, after, after_state = await _read_thread(graph, tx_saver, thread_id)
+    if (
+        after_head is None
+        or after_state is None
+        or after_head.checkpoint["id"] != head_id
+        or after != before
+        or _pending(after_state, after_head) != _pending(state, head)
+    ):
         raise _Rollback("verify_failed")
 
     logger.info(

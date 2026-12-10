@@ -119,7 +119,7 @@ class ThreadPruneResponse(BaseModel):
     skipped: int = Field(
         0,
         description="Expired threads left untouched: they use a DeltaChannel and compaction is off, "
-        "or compaction skipped them (stopped mid-step, changed meanwhile, or a failed verification)",
+        "or compaction skipped them (waiting on an interrupt, a run or checkpoint appeared, or a failed verification)",
     )
 
 

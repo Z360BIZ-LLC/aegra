@@ -96,6 +96,27 @@ def _agent_graph(saver: AsyncPostgresSaver) -> CompiledStateGraph:
     return builder.compile(checkpointer=saver)
 
 
+class FlakyState(AgentState, total=False):
+    fail: bool
+
+
+async def _flaky_subagent(state: FlakyState) -> FlakyState:
+    """The subagent saves its checkpoints, then its caller fails when asked to."""
+    result = await _SUBAGENT.ainvoke({"messages": [], "turns": state["turns"]})
+    if state.get("fail"):
+        raise RuntimeError("model call failed")
+    return {"messages": result["messages"][-1:]}
+
+
+def _flaky_graph(saver: AsyncPostgresSaver) -> CompiledStateGraph:
+    builder = StateGraph(FlakyState)
+    builder.add_node("model", _model)
+    builder.add_node("subagent", _flaky_subagent)
+    builder.add_edge(START, "model")
+    builder.add_edge("model", "subagent")
+    return builder.compile(checkpointer=saver)
+
+
 def _plain_graph(saver: AsyncPostgresSaver) -> CompiledStateGraph:
     builder = StateGraph(PlainState)
     builder.add_node("say", lambda state: {"messages": ["hi"]})
@@ -283,18 +304,18 @@ async def test_a_state_mismatch_rolls_everything_back(
     await _run_turns(graph, config, 30)
     rows = await _rows(pool, _thread_id(config))
     values = (await graph.aget_state(config)).values
-    read = thread_compaction._read_channels
+    read = thread_compaction._read_thread
     reads = 0
 
     async def read_back_differently(*args: Any, **kwargs: Any) -> Any:
         nonlocal reads
         reads += 1
-        head, channels = await read(*args, **kwargs)
+        head, channels, state = await read(*args, **kwargs)
         if reads == 2:
             channels = {**channels, "messages": channels["messages"][1:]}
-        return head, channels
+        return head, channels, state
 
-    with patch.object(thread_compaction, "_read_channels", read_back_differently):
+    with patch.object(thread_compaction, "_read_thread", read_back_differently):
         assert await compact_thread(graph, _thread_id(config)) == "verify_failed"
 
     assert await _rows(pool, _thread_id(config)) == rows
@@ -309,14 +330,14 @@ async def test_a_checkpoint_saved_after_the_read_skips_the_thread(
     saver, config = thread
     graph = _agent_graph(saver)
     await _run_turns(graph, config, 3)
-    read = thread_compaction._read_channels
+    read = thread_compaction._read_thread
 
     async def run_meanwhile(*args: Any, **kwargs: Any) -> Any:
         result = await read(*args, **kwargs)
         await _run_turns(graph, config, 1)
         return result
 
-    with patch.object(thread_compaction, "_read_channels", run_meanwhile):
+    with patch.object(thread_compaction, "_read_thread", run_meanwhile):
         assert await compact_thread(graph, _thread_id(config)) == "skipped_active"
 
     values = (await graph.aget_state(config)).values
@@ -345,3 +366,104 @@ async def test_an_empty_placeholder_blob_does_not_block_the_snapshot(
     assert await compact_thread(graph, _thread_id(config)) == "compacted"
 
     assert (await graph.aget_state(config)).values == values
+
+
+async def _namespaces(pool: Pool, thread_id: str) -> set[str]:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "SELECT DISTINCT checkpoint_ns FROM checkpoints WHERE thread_id = %s AND checkpoint_ns <> ''", (thread_id,)
+        )
+        return {row["checkpoint_ns"] for row in await cursor.fetchall()}
+
+
+async def _fail_once(graph: CompiledStateGraph, config: RunnableConfig) -> None:
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke({"messages": [], "fail": True}, config)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_a_thread_whose_last_run_failed_compacts_and_keeps_its_pending_step(
+    pool: Pool, thread: tuple[AsyncPostgresSaver, RunnableConfig]
+) -> None:
+    saver, config = thread
+    control: RunnableConfig = {"configurable": {"thread_id": str(uuid4())}}
+    graph = _flaky_graph(saver)
+    try:
+        for cfg in (config, control):
+            for _ in range(20):
+                await graph.ainvoke({"messages": [], "fail": False}, cfg)
+            await _fail_once(graph, cfg)
+        before = await graph.aget_state(config)
+        assert before.next == ("subagent",)
+        assert before.tasks[0].error is not None
+        pending_ns = {ns for ns in await _namespaces(pool, _thread_id(config)) if before.tasks[0].id in ns}
+        assert pending_ns, "the failed step left no subagent checkpoints"
+
+        assert await compact_thread(graph, _thread_id(config)) == "compacted"
+
+        after = await graph.aget_state(config)
+        assert (await _rows(pool, _thread_id(config)))["checkpoints.root"] == 1
+        assert await _namespaces(pool, _thread_id(config)) == pending_ns
+        assert after.values == before.values
+        assert after.next == before.next
+        assert [(t.id, t.name, repr(t.error)) for t in after.tasks] == [
+            (t.id, t.name, repr(t.error)) for t in before.tasks
+        ]
+        # Whatever langgraph does next with the failed step, it does the same as without compaction.
+        for cfg in (config, control):
+            await graph.ainvoke({"messages": [], "fail": False}, cfg)
+            await graph.ainvoke(None, cfg)
+        assert (await graph.aget_state(config)).values == (await graph.aget_state(control)).values
+    finally:
+        await saver.adelete_thread(_thread_id(control))
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_a_namespace_without_a_task_id_is_kept(
+    pool: Pool, thread: tuple[AsyncPostgresSaver, RunnableConfig]
+) -> None:
+    """A checkpointer=True subgraph keeps its state across calls in a namespace without a task id."""
+    saver, config = thread
+    graph = _agent_graph(saver)
+    await _run_turns(graph, config, 5)
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint, metadata) "
+            "SELECT thread_id, 'memory', checkpoint_id, NULL, checkpoint, metadata FROM checkpoints "
+            "WHERE thread_id = %s AND checkpoint_ns = '' ORDER BY checkpoint_id DESC LIMIT 1",
+            (_thread_id(config),),
+        )
+    per_call = {ns for ns in await _namespaces(pool, _thread_id(config)) if ":" in ns}
+    assert per_call
+
+    assert await compact_thread(graph, _thread_id(config)) == "compacted"
+
+    assert await _namespaces(pool, _thread_id(config)) == {"memory"}
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_a_change_in_pending_work_rolls_back(
+    pool: Pool, thread: tuple[AsyncPostgresSaver, RunnableConfig]
+) -> None:
+    saver, config = thread
+    graph = _flaky_graph(saver)
+    for _ in range(3):
+        await graph.ainvoke({"messages": [], "fail": False}, config)
+    await _fail_once(graph, config)
+    rows = await _rows(pool, _thread_id(config))
+    pending = thread_compaction._pending
+    calls = 0
+
+    def pending_changes_after(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        result = pending(*args)
+        return result if calls == 1 else (*result[:3], [])
+
+    with patch.object(thread_compaction, "_pending", pending_changes_after):
+        assert await compact_thread(graph, _thread_id(config)) == "verify_failed"
+
+    assert await _rows(pool, _thread_id(config)) == rows

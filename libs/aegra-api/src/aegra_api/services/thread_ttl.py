@@ -45,6 +45,29 @@ logger = structlog.getLogger(__name__)
 # DELETE on a claimed thread blocks on the thread_ttl cascade.
 _CLAIM_BATCH = 100
 
+_ACTIVE_RUN_STATUSES = ("pending", "running")
+
+
+def _claim_batch() -> int:
+    """Rows per claim transaction.
+
+    Every claimed thread stays locked until its batch commits, and creating a
+    run waits on that lock. Compaction reads and rewrites a thread's whole
+    state, so with it on each thread is claimed and committed on its own.
+    """
+    return 1 if settings.thread_ttl.AEGRA_COMPACT_DELTA_THREADS else _CLAIM_BATCH
+
+
+async def _has_active_run(session: AsyncSession, thread_id: str) -> bool:
+    """Whether a run is pending or running on a thread this transaction has locked.
+
+    The claim's own check reads the snapshot its statement started with, so it
+    misses a run committed just before the row lock was taken. Once the row is
+    locked no new run can be created, and a fresh statement sees every one.
+    """
+    stmt = select(RunORM.run_id).where(RunORM.thread_id == thread_id, RunORM.status.in_(_ACTIVE_RUN_STATUSES))
+    return bool(await session.scalar(stmt.exists().select()))
+
 
 class ThreadTTLConfig(BaseModel):
     """Validated TTL configuration merged from env and aegra.json."""
@@ -150,9 +173,14 @@ async def _apply_strategy(
     graph_id: str | None = None,
 ) -> str:
     """Apply one expired row's strategy inside the claim transaction; return the outcome label."""
+    if await _has_active_run(session, thread_id):
+        # Not re-armed: the next tick claims it again once the run has settled.
+        return "skipped_active"
     if strategy == "keep_latest":
         outcome = await _keep_latest(thread_id, graph_id)
-        # Re-arm whatever the outcome: a skipped thread is not re-examined
+        if outcome == "skipped_active":
+            return outcome
+        # Re-arm whatever else the outcome: a skipped thread is not re-examined
         # every tick, and is picked up again one TTL later.
         await session.execute(
             update(ThreadTTLORM)
@@ -189,7 +217,7 @@ def _expired_claim_stmt(
         select(RunORM.run_id)
         .where(
             RunORM.thread_id == ThreadTTLORM.thread_id,
-            RunORM.status.in_(("pending", "running")),
+            RunORM.status.in_(_ACTIVE_RUN_STATUSES),
         )
         .exists()
     )
@@ -283,7 +311,7 @@ async def prune_expired_threads_for_user(
     failed: set[str] = set()
     while claimed_total < config.sweep_limit:
         now = datetime.now(UTC)
-        limit = min(_CLAIM_BATCH, config.sweep_limit - claimed_total)
+        limit = min(_claim_batch(), config.sweep_limit - claimed_total)
         stmt = _expired_claim_stmt(now=now, limit=limit, user_id=user_id, auth_filter=auth_filter, exclude_ids=failed)
         claimed, deleted, pruned, skipped, failed_ids = await _process_expired_batch(session, stmt, now)
         if claimed == 0:
@@ -310,7 +338,7 @@ async def prune_threads_by_id(
     """
     active_runs_exist = (
         select(RunORM.run_id)
-        .where(RunORM.thread_id == ThreadORM.thread_id, RunORM.status.in_(("pending", "running")))
+        .where(RunORM.thread_id == ThreadORM.thread_id, RunORM.status.in_(_ACTIVE_RUN_STATUSES))
         .exists()
     )
     stmt = select(ThreadORM.thread_id, ThreadORM.metadata_json["graph_id"].astext).where(
@@ -320,7 +348,19 @@ async def prune_threads_by_id(
         stmt = stmt.where(auth_filter)
     # SKIP LOCKED: a thread mid run-creation holds a key-share lock; waiting on it would
     # recheck active runs against a stale snapshot and cascade-delete the new run.
-    claimed = (await session.execute(stmt.with_for_update(skip_locked=True, of=ThreadORM))).all()
+    locked = (await session.execute(stmt.with_for_update(skip_locked=True, of=ThreadORM))).all()
+    # Re-checked once locked, as in _has_active_run.
+    active = set(
+        (
+            await session.scalars(
+                select(RunORM.thread_id).where(
+                    RunORM.thread_id.in_([thread_id for thread_id, _ in locked]),
+                    RunORM.status.in_(_ACTIVE_RUN_STATUSES),
+                )
+            )
+        ).all()
+    )
+    claimed = [(thread_id, graph_id) for thread_id, graph_id in locked if thread_id not in active]
     owned = [thread_id for thread_id, _ in claimed]
 
     if strategy == "delete":
@@ -399,7 +439,7 @@ class ThreadTTLSweeper:
         failed: set[str] = set()
         while claimed_total < config.sweep_limit:
             now = datetime.now(UTC)
-            limit = min(_CLAIM_BATCH, config.sweep_limit - claimed_total)
+            limit = min(_claim_batch(), config.sweep_limit - claimed_total)
             stmt = _expired_claim_stmt(now=now, limit=limit, exclude_ids=failed)
             async with maker() as session:
                 claimed, deleted, pruned, skipped, failed_ids = await _process_expired_batch(session, stmt, now)
