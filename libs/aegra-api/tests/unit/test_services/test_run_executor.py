@@ -17,6 +17,7 @@ from aegra_api.services import webhook_delivery
 from aegra_api.services.run_executor import (
     _GraphResult,
     _lease_loss_cancellations,
+    _run_metric_properties,
     _shutdown_cancellations,
     _signal_end_event,
     _signal_run_done,
@@ -1154,3 +1155,20 @@ class TestStreamGraphResult:
 
         graph.aget_state.assert_awaited_once()
         assert result.state == {"count": 2}
+
+
+class TestRunMetricProperties:
+    def test_includes_trigger_label(self) -> None:
+        job = _make_job().model_copy(update={"run_metadata": {"trigger": "wakeup"}})
+        assert _run_metric_properties(job) == {
+            "run_id": "run-1",
+            "thread_id": "thread-1",
+            "user_id": "user-1",
+            "graph_id": "graph-1",
+            "trigger": "wakeup",
+        }
+
+    @pytest.mark.parametrize("trigger", [None, "", 7, "Hello there, call me back", "x" * 41, "user-message"])
+    def test_omits_missing_or_free_text_trigger(self, trigger: object) -> None:
+        job = _make_job().model_copy(update={"run_metadata": {"trigger": trigger}})
+        assert "trigger" not in _run_metric_properties(job)
