@@ -20,6 +20,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
+from langgraph.errors import InvalidUpdateError
 from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
@@ -108,6 +109,10 @@ async def _flaky_subagent(state: FlakyState) -> FlakyState:
     return {"messages": result["messages"][-1:]}
 
 
+class ClashState(AgentState, total=False):
+    clash: bool
+
+
 def _flaky_graph(saver: AsyncPostgresSaver) -> CompiledStateGraph:
     builder = StateGraph(FlakyState)
     builder.add_node("model", _model)
@@ -134,6 +139,22 @@ def _approval_graph(saver: AsyncPostgresSaver) -> CompiledStateGraph:
     builder.add_node("ask", ask)
     builder.add_edge(START, "model")
     builder.add_edge("model", "ask")
+    return builder.compile(checkpointer=saver)
+
+
+def _conflicting_graph(saver: AsyncPostgresSaver) -> CompiledStateGraph:
+    """Two parallel nodes write the single-value ``turns`` once ``clash`` is set."""
+
+    def count(state: ClashState) -> ClashState:
+        return {"turns": state["turns"] + 1} if state.get("clash") else {}
+
+    builder = StateGraph(ClashState)
+    builder.add_node("model", _model)
+    builder.add_node("left", count)
+    builder.add_node("right", count)
+    builder.add_edge(START, "model")
+    builder.add_edge("model", "left")
+    builder.add_edge("model", "right")
     return builder.compile(checkpointer=saver)
 
 
@@ -292,6 +313,26 @@ async def test_thread_waiting_on_an_interrupt_is_left_alone(
 
     assert await _rows(pool, _thread_id(config)) == rows
     assert (await graph.aget_state(config)).interrupts
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_a_thread_whose_state_cannot_be_read_is_left_alone(
+    pool: Pool, thread: tuple[AsyncPostgresSaver, RunnableConfig]
+) -> None:
+    saver, config = thread
+    graph = _conflicting_graph(saver)
+    for _ in range(3):
+        await graph.ainvoke({"messages": []}, config)
+    with pytest.raises(InvalidUpdateError):
+        await graph.ainvoke({"messages": [], "clash": True}, config)
+    with pytest.raises(InvalidUpdateError):
+        await graph.aget_state(config)
+    rows = await _rows(pool, _thread_id(config))
+
+    assert await compact_thread(graph, _thread_id(config)) == "skipped_unreadable"
+
+    assert await _rows(pool, _thread_id(config)) == rows
 
 
 @pytest.mark.e2e

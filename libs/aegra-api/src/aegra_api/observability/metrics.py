@@ -36,7 +36,8 @@ THREAD_TTL_SWEPT = prometheus_client.Counter(
     "history pruned by the checkpointer), skipped_delta (keep_latest declined: the "
     "thread uses a DeltaChannel and pruning would reconstruct it empty), compacted "
     "(AEGRA_COMPACT_DELTA_THREADS: only the latest checkpoint kept, delta channels "
-    "snapshotted), skipped_interrupted (left alone: waiting on an interrupt), skipped_active "
+    "snapshotted), skipped_interrupted (left alone: waiting on an interrupt), skipped_unreadable "
+    "(left alone: its state cannot be read, the head's pending writes conflict), skipped_active "
     "(left alone until the next tick: a run or a new checkpoint appeared), verify_failed (rolled "
     "back: the state read back differed), error (item failed and will be retried "
     "next tick).",
@@ -49,6 +50,7 @@ for _outcome in (
     "skipped_delta",
     "compacted",
     "skipped_interrupted",
+    "skipped_unreadable",
     "skipped_active",
     "verify_failed",
     "error",

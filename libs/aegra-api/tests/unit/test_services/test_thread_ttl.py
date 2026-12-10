@@ -418,7 +418,9 @@ class TestCompaction:
         session.execute.assert_awaited_once()  # the claim, no re-arm
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("outcome", ["skipped_interrupted", "skipped_active", "verify_failed"])
+    @pytest.mark.parametrize(
+        "outcome", ["skipped_interrupted", "skipped_unreadable", "skipped_active", "verify_failed"]
+    )
     async def test_a_thread_left_alone_counts_as_skipped(self, outcome: str) -> None:
         claim_result = MagicMock()
         claim_result.all.return_value = [("t-1", "keep_latest", 30.0, "deep_agent")]

@@ -379,14 +379,15 @@ A thread whose last run failed or was cancelled is compacted too: its pending
 step stays on the latest checkpoint with its writes, and the subgraph namespaces
 of that step are kept. Namespaces without a task id belong to
 `checkpointer=True` subgraphs, whose state outlives a call, and are always kept.
-Left alone: threads waiting on an interrupt, threads with a pending or running
+Left alone: threads waiting on an interrupt, threads whose state cannot be read
+(the head's pending writes conflict, so every read raises), threads with a pending or running
 run (checked again after the thread row is locked), and threads of graphs no
 longer in `aegra.json` (those go to the checkpointer's own prune). While
 compaction is on, the sweep claims and commits one thread at a time, so a run
 created on a thread being compacted waits for that thread only.
 
 Outcomes are counted in `aegra_thread_ttl_swept_threads_total`: `compacted`,
-`skipped_interrupted`, `skipped_active` (a run or a new checkpoint appeared; the
+`skipped_interrupted`, `skipped_unreadable`, `skipped_active` (a run or a new checkpoint appeared; the
 thread is retried on the next sweep), `verify_failed` and `error`. Only the
 latest checkpoint is kept, so `/threads/{id}/history` returns one entry whose
 `parent_checkpoint` is `null`, and older checkpoints can no longer be resumed or
