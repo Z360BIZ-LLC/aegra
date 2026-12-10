@@ -245,27 +245,31 @@ def test_structured_fields_work(monkeypatch, caplog, capsys):
     assert parsed.get("trace_id") == "tx-123"
 
 
+_MIDDLEWARE = "aegra_api.middleware.logger_middleware"
+
+
 def test_request_metrics_time_to_first_byte_and_count_5xx(monkeypatch):
-    """Latency stops at the response start (streams don't count as slow); 5xx also counts as an error."""
+    """Latency stops at the response start and is emitted then, not when a stream closes; 5xx also counts."""
     monkeypatch.setenv("LOG_EXCLUDE_PATHS", "/health")
     reload_logging_modules()
 
-    import aegra_api.middleware.logger_middleware as logger_middleware
+    from aegra_api.middleware.logger_middleware import StructLogMiddleware
 
     emitted: list[tuple[str, float, dict]] = []
     monkeypatch.setattr(
-        logger_middleware,
-        "emit_metric",
-        lambda name, value, **kwargs: emitted.append((name, value, kwargs)),
+        f"{_MIDDLEWARE}.emit_metric", lambda name, value, **kwargs: emitted.append((name, value, kwargs))
     )
     clock = iter([0, 40_000_000, 9_000_000_000])  # start, response start (40 ms), end (9 s)
-    monkeypatch.setattr(logger_middleware.time, "perf_counter_ns", lambda: next(clock))
+    monkeypatch.setattr(f"{_MIDDLEWARE}.time.perf_counter_ns", lambda: next(clock))
+    emitted_before_body: list[str] = []
 
     async def asgi_stream(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
+        emitted_before_body.extend(name for name, _, _ in emitted)
         await send({"type": "http.response.body", "body": b"chunk"})
 
-    TestClient(logger_middleware.StructLogMiddleware(asgi_stream)).get("/threads/t1/runs/stream")
+    TestClient(StructLogMiddleware(asgi_stream)).get("/threads/t1/runs/stream")
+    assert emitted_before_body == ["RequestLatencyMs"]
     assert emitted == [
         (
             "RequestLatencyMs",
@@ -284,8 +288,25 @@ def test_request_metrics_time_to_first_byte_and_count_5xx(monkeypatch):
         await send({"type": "http.response.start", "status": 500, "headers": []})
         await send({"type": "http.response.body", "body": b"error"})
 
-    TestClient(logger_middleware.StructLogMiddleware(asgi_500)).get("/runs")
+    TestClient(StructLogMiddleware(asgi_500)).get("/runs")
     assert [name for name, _, _ in emitted] == ["RequestLatencyMs", "RequestServerErrors"]
+
+
+def test_request_metrics_count_unhandled_exception_once(monkeypatch):
+    """An app that raises before sending headers still counts as one 5xx request."""
+    reload_logging_modules()
+
+    from aegra_api.middleware.logger_middleware import StructLogMiddleware
+
+    emitted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(f"{_MIDDLEWARE}.emit_metric", lambda name, value, **kwargs: emitted.append((name, kwargs)))
+
+    async def asgi_boom(scope, receive, send):
+        raise RuntimeError("boom")
+
+    TestClient(StructLogMiddleware(asgi_boom), raise_server_exceptions=False).get("/runs")
+    assert [name for name, _ in emitted] == ["RequestLatencyMs", "RequestServerErrors"]
+    assert emitted[0][1]["properties"]["status_code"] == 500
 
 
 def test_request_metrics_skip_excluded_paths(monkeypatch):
@@ -293,14 +314,14 @@ def test_request_metrics_skip_excluded_paths(monkeypatch):
     monkeypatch.setenv("LOG_EXCLUDE_PATHS", "/health")
     reload_logging_modules()
 
-    import aegra_api.middleware.logger_middleware as logger_middleware
+    from aegra_api.middleware.logger_middleware import StructLogMiddleware
 
     emitted: list[str] = []
-    monkeypatch.setattr(logger_middleware, "emit_metric", lambda name, value, **kwargs: emitted.append(name))
+    monkeypatch.setattr(f"{_MIDDLEWARE}.emit_metric", lambda name, value, **kwargs: emitted.append(name))
 
     async def asgi_ok(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
 
-    TestClient(logger_middleware.StructLogMiddleware(asgi_ok)).get("/health")
+    TestClient(StructLogMiddleware(asgi_ok)).get("/health")
     assert emitted == []
