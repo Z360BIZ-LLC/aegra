@@ -8,6 +8,7 @@ Single source of truth for executing a graph run. Both LocalExecutor
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any
@@ -230,14 +231,26 @@ def _emit_run_terminal_metrics(
     )
 
 
+# Short snake_case labels only: run metadata is caller-supplied, so free text never reaches the logs.
+_TRIGGER_LABEL = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
 def _run_metric_properties(job: RunJob) -> dict[str, Any]:
-    """Return high-cardinality run context as log properties, not dimensions."""
-    return {
+    """Return high-cardinality run context as log properties, not dimensions.
+
+    ``trigger`` is why the run started (``metadata.trigger``, sent by the app), so log-based alarms can
+    tell runs started by people from runs the system started on its own.
+    """
+    properties = {
         "run_id": job.identity.run_id,
         "thread_id": job.identity.thread_id,
         "user_id": job.user.identity,
         "graph_id": job.identity.graph_id,
     }
+    trigger = job.run_metadata.get("trigger")
+    if isinstance(trigger, str) and _TRIGGER_LABEL.fullmatch(trigger):
+        properties["trigger"] = trigger
+    return properties
 
 
 async def _best_effort_flush(run_id: str) -> None:
