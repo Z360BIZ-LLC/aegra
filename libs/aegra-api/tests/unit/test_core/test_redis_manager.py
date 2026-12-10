@@ -143,6 +143,37 @@ class TestRedisManager:
         manager._blocking_pool = None
 
     @pytest.mark.asyncio
+    async def test_both_pools_authenticate_with_redis_secret(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """HIPAA-024: once the beta Valkey user group is attached, a connection without
+        credentials gets NOAUTH. The BLPOP pool is how workers pick up runs, so it must
+        log in with REDIS_SECRET like the shared pool does."""
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_URL", "rediss://cache.internal:6379/0")
+        monkeypatch.setenv("REDIS_SECRET", '{"username": "z360agent", "password": "s3cret"}')
+        manager = RedisManager()
+        real_from_url = aioredis.ConnectionPool.from_url
+        pools: list[aioredis.ConnectionPool] = []
+
+        def capture_from_url(url: str, **kwargs: object) -> aioredis.ConnectionPool:
+            pools.append(real_from_url(url, **kwargs))
+            return pools[-1]
+
+        with (
+            patch("aegra_api.core.redis_manager.aioredis.ConnectionPool.from_url", side_effect=capture_from_url),
+            patch("aegra_api.core.redis_manager.aioredis.Redis", side_effect=lambda **_: AsyncMock()),
+        ):
+            await manager.initialize()
+
+        for pool in pools:
+            conn = pool.make_connection()
+            assert (conn.username, conn.password) == ("z360agent", "s3cret")
+            assert (conn.host, conn.port) == ("cache.internal", 6379)
+
+        manager._client = None
+        manager._pool = None
+        manager._blocking_client = None
+        manager._blocking_pool = None
+
+    @pytest.mark.asyncio
     async def test_real_pool_connections_carry_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """End-to-end through the real ConnectionPool: connections built from
         the pool's kwargs must have retries (asyncio default is 0)."""

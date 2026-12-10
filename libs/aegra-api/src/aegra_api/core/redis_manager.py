@@ -62,8 +62,10 @@ class RedisManager:
 
         # BLPOP needs a read timeout longer than its block. No retry: a reissued BLPOP would hide
         # a reply lost with the old connection, so errors surface and _dequeue polls Postgres.
+        # Same credentials as the shared pool: without them every BLPOP gets NOAUTH, and a run
+        # waits out STUCK_PENDING_THRESHOLD_SECONDS before the Postgres poll will pick it up.
         self._blocking_pool = aioredis.ConnectionPool.from_url(
-            settings.redis.REDIS_URL,
+            authenticated_url,
             max_connections=settings.worker.WORKER_COUNT + 2,
             decode_responses=True,
             health_check_interval=settings.redis.REDIS_HEALTH_CHECK_INTERVAL,
