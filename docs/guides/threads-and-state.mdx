@@ -368,18 +368,29 @@ graph listed in `aegra.json`, `DeltaChannel` or not, down to its latest checkpoi
 
 1. It stores a full `_DeltaSnapshot` of each delta channel on the latest
    checkpoint, at the channel's current version, so reading it needs no ancestor.
-2. In the same transaction it deletes every other checkpoint, write and blob of
-   the thread, subgraph namespaces included, and clears the latest checkpoint's parent.
-3. It reads the state back inside that transaction and commits only if it is
-   identical to the state before; otherwise it rolls back.
+2. In the same transaction it deletes every older checkpoint of the thread with
+   its writes and blobs, and every per-call subgraph namespace (`node:task_id`),
+   then clears the latest checkpoint's parent.
+3. It reads the thread back inside that transaction and commits only if the
+   channel values, next tasks, their writes and errors, and interrupts are all
+   identical to before; otherwise it rolls back.
 
-Threads stopped mid-step (waiting on an interrupt, or after an error) are left
-alone, as are threads of graphs no longer in `aegra.json` (those go to the
-checkpointer's own prune). Outcomes are counted in
-`aegra_thread_ttl_swept_threads_total`: `compacted`, `skipped_interrupted`,
-`skipped_active` (a checkpoint was saved meanwhile), `verify_failed` and `error`.
-Only the latest checkpoint is kept, so `/threads/{id}/history` returns one entry
-and older checkpoints can no longer be resumed or forked.
+A thread whose last run failed or was cancelled is compacted too: its pending
+step stays on the latest checkpoint with its writes, and the subgraph namespaces
+of that step are kept. Namespaces without a task id belong to
+`checkpointer=True` subgraphs, whose state outlives a call, and are always kept.
+Left alone: threads waiting on an interrupt, threads with a pending or running
+run (checked again after the thread row is locked), and threads of graphs no
+longer in `aegra.json` (those go to the checkpointer's own prune). While
+compaction is on, the sweep claims and commits one thread at a time, so a run
+created on a thread being compacted waits for that thread only.
+
+Outcomes are counted in `aegra_thread_ttl_swept_threads_total`: `compacted`,
+`skipped_interrupted`, `skipped_active` (a run or a new checkpoint appeared; the
+thread is retried on the next sweep), `verify_failed` and `error`. Only the
+latest checkpoint is kept, so `/threads/{id}/history` returns one entry whose
+`parent_checkpoint` is `null`, and older checkpoints can no longer be resumed or
+forked. That is expected, not a regression.
 
 Individual threads can override the default at creation:
 
