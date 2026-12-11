@@ -1157,6 +1157,46 @@ class TestStreamGraphResult:
         assert result.state == {"count": 2}
 
 
+class TestStreamGraphConfig:
+    """The config ``_stream_graph`` builds for the graph from the job."""
+
+    async def test_run_metadata_reaches_the_graph_config_under_server_keys(self) -> None:
+        job = RunJob(
+            identity=RunIdentity(run_id="run-1", thread_id="thread-1", graph_id="graph-1"),
+            user=User(identity="user-1"),
+            execution=RunExecution(input_data={"msg": "hello"}),
+            run_metadata={"trigger": "wakeup", "run_id": "spoofed-run", "graph_id": "spoofed-graph"},
+        )
+        streamed: dict[str, Any] = {}
+
+        async def _events(**kwargs: Any) -> AsyncIterator[tuple[str, Any]]:
+            streamed.update(kwargs["config"])
+            return
+            yield  # noqa: RET504 — makes this an async generator
+
+        mock_graph = MagicMock()
+        mock_graph.__aenter__ = AsyncMock(return_value=mock_graph)
+        mock_graph.__aexit__ = AsyncMock(return_value=False)
+        mock_graph.with_config.return_value.aget_state = AsyncMock(return_value=None)
+        mock_service = MagicMock()
+        mock_service.get_graph = MagicMock(return_value=mock_graph)
+
+        with (
+            patch.object(run_executor_module, "get_langgraph_service", return_value=mock_service),
+            patch.object(run_executor_module, "stream_graph_events", _events),
+            patch.object(run_executor_module, "with_auth_ctx") as mock_auth,
+        ):
+            mock_auth.return_value.__aenter__ = AsyncMock(return_value=None)
+            mock_auth.return_value.__aexit__ = AsyncMock(return_value=False)
+            await run_executor_module._stream_graph(job)
+
+        assert mock_service.get_graph.call_args.kwargs["config"]["metadata"]["trigger"] == "wakeup"
+        assert streamed["metadata"]["trigger"] == "wakeup"
+        assert streamed["metadata"]["run_id"] == "run-1"
+        assert "graph_id" not in streamed["metadata"]
+        assert streamed["configurable"]["graph_id"] == "graph-1"
+
+
 class TestRunMetricProperties:
     def test_includes_trigger_label(self) -> None:
         job = _make_job().model_copy(update={"run_metadata": {"trigger": "wakeup"}})

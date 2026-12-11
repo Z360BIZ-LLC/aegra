@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph_sdk import Auth
 
@@ -38,6 +39,7 @@ def _run_config(
     *,
     additional_config: dict[str, Any] | None = None,
     checkpoint: dict[str, Any] | None = None,
+    run_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return create_run_config(
         "run-789",
@@ -47,6 +49,7 @@ def _run_config(
         graph_id="agent",
         additional_config=additional_config,
         checkpoint=checkpoint,
+        run_metadata=run_metadata,
     )
 
 
@@ -231,6 +234,41 @@ def test_run_config_server_tracing_metadata_wins() -> None:
     assert config["metadata"] == {**METADATA_SERVER_VALUES, "langfuse_user_id": "user-123", "note": "n"}
 
 
+# The run request's top-level `metadata` (the app's `trigger`) reaches the graph, as on LangGraph Server.
+def test_run_config_carries_run_metadata() -> None:
+    assert _run_config(run_metadata={"trigger": "wakeup"})["metadata"]["trigger"] == "wakeup"
+
+
+def test_run_metadata_wins_over_client_config_metadata() -> None:
+    config = _run_config(
+        additional_config={"metadata": {"trigger": "client", "note": "n"}},
+        run_metadata={"trigger": "wakeup", "source": "app"},
+    )
+
+    assert config["metadata"] == {**METADATA_SERVER_VALUES, "trigger": "wakeup", "note": "n", "source": "app"}
+
+
+@pytest.mark.parametrize("key", sorted(SERVER_VALUES))
+def test_run_metadata_cannot_override_server_key(key: str) -> None:
+    metadata = _run_config(run_metadata={key: "victim", "trigger": "wakeup"})["metadata"]
+
+    assert metadata["trigger"] == "wakeup"
+    if key in METADATA_SERVER_VALUES:
+        assert metadata[key] == METADATA_SERVER_VALUES[key]
+    else:
+        assert key not in metadata
+
+
+def test_server_tracing_metadata_wins_over_run_metadata() -> None:
+    with patch(
+        "aegra_api.services.langgraph_service.get_tracing_metadata",
+        return_value={"langfuse_user_id": "user-123"},
+    ):
+        config = _run_config(run_metadata={"langfuse_user_id": "victim"})
+
+    assert config["metadata"]["langfuse_user_id"] == "user-123"
+
+
 class _State(TypedDict, total=False):
     seen: dict[str, Any]
     count: int
@@ -276,3 +314,17 @@ async def test_graph_runs_on_the_pinned_thread_and_identity_despite_client_keys(
     assert out["count"] == 1
     victim_state = await compiled.aget_state({"configurable": {"thread_id": "victim-thread"}})
     assert victim_state.values["count"] == 101
+
+
+async def test_graph_node_reads_run_metadata_from_its_config() -> None:
+    def _read_trigger(state: _State) -> _State:
+        return {"seen": {"trigger": get_config()["metadata"].get("trigger")}}
+
+    graph = StateGraph(_State).add_node("read", _read_trigger).add_edge(START, "read").add_edge("read", END)
+    config = create_run_config(
+        str(uuid4()), "thread-456", USER, assistant_id="a", graph_id="g", run_metadata={"trigger": "wakeup"}
+    )
+
+    out = await graph.compile(checkpointer=InMemorySaver()).ainvoke({}, config)
+
+    assert out["seen"] == {"trigger": "wakeup"}
