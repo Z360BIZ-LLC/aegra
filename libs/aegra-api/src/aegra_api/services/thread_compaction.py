@@ -22,7 +22,10 @@ back inside the same transaction equals the state before:
 4. Re-read through the transaction; roll back on any difference.
 
 A thread waiting on an interrupt is left alone: answering it can need the
-subgraph checkpoints of the interrupted call. A thread that stopped after an
+subgraph checkpoints of the interrupted call. So is a thread whose state cannot
+be read: when the head's pending writes conflict (two tasks wrote one
+single-value channel in the step that failed), every read, the app's included,
+raises, and the verify step could never pass. A thread that stopped after an
 error or a cancel is compacted: its pending tasks live on the head, their
 writes stay with it, and their subgraph namespaces are kept. Namespaces
 without a task id belong to ``checkpointer=True`` subgraphs, whose state
@@ -47,6 +50,7 @@ from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import CheckpointTuple
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
+from langgraph.errors import InvalidUpdateError
 from langgraph.pregel import Pregel
 from langgraph.pregel._checkpoint import achannels_from_checkpoint
 from langgraph.types import StateSnapshot
@@ -56,7 +60,7 @@ from psycopg_pool import AsyncConnectionPool
 
 logger = structlog.getLogger(__name__)
 
-CompactionOutcome = Literal["compacted", "skipped_interrupted", "skipped_active", "verify_failed"]
+CompactionOutcome = Literal["compacted", "skipped_interrupted", "skipped_unreadable", "skipped_active", "verify_failed"]
 
 _LATEST_ROOT_CHECKPOINT_SQL = """
 SELECT checkpoint_id FROM checkpoints
@@ -177,7 +181,12 @@ async def compact_thread(graph: Pregel, thread_id: str) -> CompactionOutcome:
         raise TypeError("compact_thread needs a graph with a pooled AsyncPostgresSaver")
     pool = saver.conn
 
-    head, before, state = await _read_thread(graph, saver, thread_id)
+    try:
+        head, before, state = await _read_thread(graph, saver, thread_id)
+    except InvalidUpdateError as exc:
+        # No traceback: its frames hold the thread's state.
+        logger.warning("Thread compaction skipped: state cannot be read", thread_id=thread_id, error=str(exc))
+        return "skipped_unreadable"
     if head is None or state is None:
         return "compacted"
     if state.interrupts:
