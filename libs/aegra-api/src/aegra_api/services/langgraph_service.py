@@ -12,7 +12,7 @@ import copy
 import importlib.util
 import json
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -778,11 +778,20 @@ def create_run_config(
     graph_id: str,
     additional_config: dict[str, Any] | None = None,
     checkpoint: dict[str, Any] | None = None,
+    run_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create the LangGraph config for a run: the client config, then server-owned keys over it."""
+    """Create the LangGraph config for a run: the client config, then server-owned keys over it.
+
+    The run request's top-level `metadata` lands in `config["metadata"]` over the client's
+    `config.metadata`, as LangGraph Server merges them; server-owned keys still win over both.
+    """
     # Z360 fork: `user_id`/`user_display_name` stay the client's even with an auth module.
     # Our auth identity is the org; the app names the user here.
     client_config = sanitize_client_config(additional_config)
+    if run_metadata:
+        # Same reserved-key filter as the client config, so run metadata cannot pose as the server.
+        run_meta = sanitize_client_config({"metadata": run_metadata}).get("metadata", {})
+        client_config["metadata"] = {**client_config.get("metadata", {}), **run_meta}
     cfg = inject_user_context(user, client_config)
     cfg["configurable"].update(checkpoint_coordinates(checkpoint))
     cfg["configurable"].update(thread_id=thread_id, run_id=run_id, assistant_id=assistant_id, graph_id=graph_id)
