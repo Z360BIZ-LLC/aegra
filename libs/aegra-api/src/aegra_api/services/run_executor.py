@@ -14,7 +14,9 @@ from time import perf_counter
 from typing import Any
 
 import structlog
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from observability.cloudwatch_emf import emit_metric
+from psycopg_pool import AsyncConnectionPool
 
 from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
@@ -368,6 +370,7 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
         ) as graph,
         with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
     ):
+        await _drop_missing_checkpoint(graph, run_config, job)
         if job.execution.event_streaming_v2:
             await _stream_native_v2(job, graph, execution_input, run_config, result)
         else:
@@ -382,6 +385,49 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
         await _materialize_thread_state(graph, job, result)
 
     return result
+
+
+async def _drop_missing_checkpoint(graph: Any, run_config: dict[str, Any], job: RunJob) -> None:
+    """Run from the thread's latest state when the requested checkpoint no longer exists.
+
+    LangGraph starts from an empty state when a run names a checkpoint it cannot
+    find, and the TTL sweep compacts a thread down to its latest checkpoint. So a
+    client holding an older id, such as a browser tab that missed a run, would
+    start the conversation over. Checked here, inside the run: a pending or
+    running run keeps the sweep off its thread, so the checkpoint cannot be
+    compacted away after this read.
+    """
+    configurable = run_config.get("configurable", {})
+    checkpoint_id = configurable.get("checkpoint_id")
+    if checkpoint_id is None or graph.checkpointer is None:
+        return
+    checkpoint_ns = configurable.get("checkpoint_ns", "")
+    if await _checkpoint_exists(graph.checkpointer, job.identity.thread_id, checkpoint_ns, checkpoint_id):
+        return
+    for key in ("checkpoint_id", "checkpoint_ns", "checkpoint_map"):
+        configurable.pop(key, None)
+    emit_metric("RunCheckpointMissing", 1, properties=_run_metric_properties(job))
+    logger.warning(
+        "Run checkpoint not found, continuing from the latest state",
+        run_id=job.identity.run_id,
+        thread_id=job.identity.thread_id,
+        checkpoint_id=checkpoint_id,
+    )
+
+
+_CHECKPOINT_EXISTS_SQL = """
+SELECT 1 FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = %s AND checkpoint_id = %s
+"""
+
+
+async def _checkpoint_exists(saver: Any, thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> bool:
+    """Whether the thread has this checkpoint, by primary key, without loading its state."""
+    if isinstance(saver, AsyncPostgresSaver) and isinstance(saver.conn, AsyncConnectionPool):
+        async with saver.conn.connection() as conn:
+            cursor = await conn.execute(_CHECKPOINT_EXISTS_SQL, (thread_id, checkpoint_ns, checkpoint_id))
+            return await cursor.fetchone() is not None
+    config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns, "checkpoint_id": checkpoint_id}}
+    return await saver.aget_tuple(config) is not None
 
 
 async def _materialize_thread_state(graph: Any, job: RunJob, result: _GraphResult) -> None:

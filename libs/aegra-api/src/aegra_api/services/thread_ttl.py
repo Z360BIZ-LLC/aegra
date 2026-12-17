@@ -371,7 +371,8 @@ async def prune_threads_by_id(
 
     pruned = 0
     for thread_id, graph_id in claimed:
-        pruned += await _keep_latest(thread_id, graph_id) in ("pruned", "compacted")
+        # An unchanged thread already holds only its latest checkpoint, as a prune leaves it.
+        pruned += await _keep_latest(thread_id, graph_id) in ("pruned", "compacted", "skipped_unchanged")
     await session.commit()
     return pruned
 

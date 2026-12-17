@@ -21,6 +21,10 @@ back inside the same transaction equals the state before:
    pending tasks. Clear the head's parent.
 4. Re-read through the transaction; roll back on any difference.
 
+A thread with a single root checkpoint has nothing to delete, which is every
+thread nobody used since its last compaction. One indexed count finds that before
+the state is read, so the sweep can revisit idle threads often and cheaply.
+
 A thread waiting on an interrupt is left alone: answering it can need the
 subgraph checkpoints of the interrupted call. So is a thread whose state cannot
 be read: when the head's pending writes conflict (two tasks wrote one
@@ -40,6 +44,7 @@ checkpointer upgrade changes them.
 """
 
 from collections.abc import Mapping
+from time import perf_counter
 from typing import Any, Literal
 
 import structlog
@@ -60,7 +65,16 @@ from psycopg_pool import AsyncConnectionPool
 
 logger = structlog.getLogger(__name__)
 
-CompactionOutcome = Literal["compacted", "skipped_interrupted", "skipped_unreadable", "skipped_active", "verify_failed"]
+CompactionOutcome = Literal[
+    "compacted", "skipped_unchanged", "skipped_interrupted", "skipped_unreadable", "skipped_active", "verify_failed"
+]
+
+# Two rows are enough to tell "one checkpoint" from "history to compact".
+_HAS_HISTORY_SQL = """
+SELECT count(*) AS root_checkpoints FROM (
+    SELECT 1 FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = '' LIMIT 2
+) AS root
+"""
 
 _LATEST_ROOT_CHECKPOINT_SQL = """
 SELECT checkpoint_id FROM checkpoints
@@ -180,6 +194,12 @@ async def compact_thread(graph: Pregel, thread_id: str) -> CompactionOutcome:
     if not isinstance(saver, AsyncPostgresSaver) or not isinstance(saver.conn, AsyncConnectionPool):
         raise TypeError("compact_thread needs a graph with a pooled AsyncPostgresSaver")
     pool = saver.conn
+    started = perf_counter()
+
+    async with pool.connection() as conn:
+        row = await (await conn.execute(_HAS_HISTORY_SQL, (thread_id,))).fetchone()
+    if row is None or row["root_checkpoints"] <= 1:
+        return "skipped_unchanged"
 
     try:
         head, before, state = await _read_thread(graph, saver, thread_id)
@@ -197,7 +217,7 @@ async def compact_thread(graph: Pregel, thread_id: str) -> CompactionOutcome:
         try:
             async with conn.transaction():
                 outcome = await _compact_in_transaction(
-                    conn, graph, saver, thread_id=thread_id, head=head, before=before, state=state
+                    conn, graph, saver, thread_id=thread_id, head=head, before=before, state=state, started=started
                 )
         except _Rollback as rollback:
             if rollback.outcome == "verify_failed":
@@ -215,6 +235,7 @@ async def _compact_in_transaction(
     head: CheckpointTuple,
     before: dict[str, Any],
     state: StateSnapshot,
+    started: float,
 ) -> CompactionOutcome:
     specs = graph.channels
     head_id = head.checkpoint["id"]
@@ -280,5 +301,6 @@ async def _compact_in_transaction(
         checkpoints_deleted=checkpoints.rowcount,
         writes_deleted=writes.rowcount,
         blobs_deleted=blobs.rowcount,
+        duration_ms=round((perf_counter() - started) * 1000),
     )
     return "compacted"

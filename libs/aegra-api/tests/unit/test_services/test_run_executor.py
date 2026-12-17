@@ -15,6 +15,7 @@ from aegra_api.models.runs import Durability
 from aegra_api.services import run_executor as run_executor_module
 from aegra_api.services import webhook_delivery
 from aegra_api.services.run_executor import (
+    _drop_missing_checkpoint,
     _GraphResult,
     _lease_loss_cancellations,
     _run_metric_properties,
@@ -1212,3 +1213,55 @@ class TestRunMetricProperties:
     def test_omits_missing_or_free_text_trigger(self, trigger: object) -> None:
         job = _make_job().model_copy(update={"run_metadata": {"trigger": trigger}})
         assert "trigger" not in _run_metric_properties(job)
+
+
+class TestDropMissingCheckpoint:
+    """A run naming a checkpoint that compaction deleted runs from the latest state, not from nothing."""
+
+    @staticmethod
+    def _graph(found: object) -> MagicMock:
+        graph = MagicMock()
+        graph.checkpointer.aget_tuple = AsyncMock(return_value=found)
+        return graph
+
+    @pytest.mark.asyncio
+    async def test_drops_a_checkpoint_the_thread_no_longer_has(self) -> None:
+        graph = self._graph(None)
+        run_config = {
+            "configurable": {
+                "thread_id": "thread-1",
+                "checkpoint_id": "gone",
+                "checkpoint_ns": "",
+                "checkpoint_map": {"": "gone"},
+                "org_id": "7",
+            }
+        }
+
+        with patch.object(run_executor_module, "emit_metric") as emit:
+            await _drop_missing_checkpoint(graph, run_config, _make_job())
+
+        assert run_config == {"configurable": {"thread_id": "thread-1", "org_id": "7"}}
+        lookup = graph.checkpointer.aget_tuple.await_args.args[0]
+        assert lookup == {"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "gone"}}
+        assert emit.call_args.args[:2] == ("RunCheckpointMissing", 1)
+
+    @pytest.mark.asyncio
+    async def test_keeps_a_checkpoint_that_still_exists(self) -> None:
+        graph = self._graph(MagicMock())
+        run_config = {"configurable": {"thread_id": "thread-1", "checkpoint_id": "older", "checkpoint_ns": ""}}
+
+        with patch.object(run_executor_module, "emit_metric") as emit:
+            await _drop_missing_checkpoint(graph, run_config, _make_job())
+
+        assert run_config["configurable"]["checkpoint_id"] == "older"
+        emit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_a_checkpoint_is_not_looked_up(self) -> None:
+        graph = self._graph(None)
+        run_config = {"configurable": {"thread_id": "thread-1"}}
+
+        await _drop_missing_checkpoint(graph, run_config, _make_job())
+
+        graph.checkpointer.aget_tuple.assert_not_awaited()
+        assert run_config == {"configurable": {"thread_id": "thread-1"}}
