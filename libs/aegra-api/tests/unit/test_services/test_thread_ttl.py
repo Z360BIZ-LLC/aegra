@@ -419,7 +419,7 @@ class TestCompaction:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "outcome", ["skipped_interrupted", "skipped_unreadable", "skipped_active", "verify_failed"]
+        "outcome", ["skipped_unchanged", "skipped_interrupted", "skipped_unreadable", "skipped_active", "verify_failed"]
     )
     async def test_a_thread_left_alone_counts_as_skipped(self, outcome: str) -> None:
         claim_result = MagicMock()
@@ -479,10 +479,10 @@ class TestCompaction:
         assert [call.args[1]._limit_clause.value for call in batch.await_args_list] == [1, 1, 1]
 
     @pytest.mark.asyncio
-    async def test_prune_by_id_counts_compacted_threads(self) -> None:
+    async def test_prune_by_id_counts_compacted_and_already_compact_threads(self) -> None:
         session = _session()
         claimed = MagicMock()
-        claimed.all.return_value = [("t-1", "deep_agent"), ("t-2", "deep_agent")]
+        claimed.all.return_value = [("t-1", "deep_agent"), ("t-2", "deep_agent"), ("t-3", "deep_agent")]
         session.execute.return_value = claimed
         session.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
 
@@ -490,12 +490,14 @@ class TestCompaction:
             patch("aegra_api.services.thread_ttl.get_langgraph_service", return_value=self._service(object())),
             patch(
                 "aegra_api.services.thread_ttl.compact_thread",
-                AsyncMock(side_effect=["compacted", "skipped_interrupted"]),
+                AsyncMock(side_effect=["compacted", "skipped_unchanged", "skipped_interrupted"]),
             ),
         ):
-            count = await prune_threads_by_id(session, thread_ids=["t-1", "t-2"], strategy="keep_latest", user_id="u-1")
+            count = await prune_threads_by_id(
+                session, thread_ids=["t-1", "t-2", "t-3"], strategy="keep_latest", user_id="u-1"
+            )
 
-        assert count == 1
+        assert count == 2
 
 
 class TestActiveRunRecheck:

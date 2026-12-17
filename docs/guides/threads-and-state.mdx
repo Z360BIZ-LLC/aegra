@@ -194,6 +194,8 @@ run = await client.runs.create(
 
 If both are set, keys in `checkpoint` win over `checkpoint_id`. A `checkpoint_id` that is not a UUID returns `422`.
 
+A `checkpoint_id` the thread no longer has (for example, one removed by `keep_latest` compaction) does not start the run from an empty state: the run continues from the thread's latest state and aegra logs `Run checkpoint not found, continuing from the latest state` with a `RunCheckpointMissing` metric.
+
 ## Checkpoint durability
 
 By default LangGraph writes a checkpoint after every step of a run, in the background. Set `durability` on a run to change when checkpoints are written:
@@ -375,6 +377,11 @@ graph listed in `aegra.json`, `DeltaChannel` or not, down to its latest checkpoi
    channel values, next tasks, their writes and errors, and interrupts are all
    identical to before; otherwise it rolls back.
 
+A thread with a single root checkpoint has nothing to compact, which is every
+thread unused since its last compaction. One indexed count finds that before the
+state is read, and the thread is re-armed as `skipped_unchanged`, so a short TTL
+stays cheap for idle threads.
+
 A thread whose last run failed or was cancelled is compacted too: its pending
 step stays on the latest checkpoint with its writes, and the subgraph namespaces
 of that step are kept. Namespaces without a task id belong to
@@ -387,11 +394,13 @@ compaction is on, the sweep claims and commits one thread at a time, so a run
 created on a thread being compacted waits for that thread only.
 
 Outcomes are counted in `aegra_thread_ttl_swept_threads_total`: `compacted`,
-`skipped_interrupted`, `skipped_unreadable`, `skipped_active` (a run or a new checkpoint appeared; the
+`skipped_unchanged`, `skipped_interrupted`, `skipped_unreadable`, `skipped_active` (a run or a new checkpoint appeared; the
 thread is retried on the next sweep), `verify_failed` and `error`. Only the
 latest checkpoint is kept, so `/threads/{id}/history` returns one entry whose
 `parent_checkpoint` is `null`, and older checkpoints can no longer be resumed or
-forked. That is expected, not a regression.
+forked (a run naming one continues from the latest state, see above). That is
+expected, not a regression. Each `Thread compacted` log line carries
+`duration_ms`, the time the thread was held.
 
 Individual threads can override the default at creation:
 

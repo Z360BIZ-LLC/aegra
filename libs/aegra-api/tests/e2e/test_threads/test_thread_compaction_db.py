@@ -28,7 +28,10 @@ from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from aegra_api.models.auth import User
+from aegra_api.models.run_job import RunExecution, RunIdentity, RunJob
 from aegra_api.services import thread_compaction
+from aegra_api.services.run_executor import _drop_missing_checkpoint
 from aegra_api.services.thread_compaction import compact_thread
 from aegra_api.settings import settings
 
@@ -277,9 +280,29 @@ async def test_compacting_a_compacted_thread_changes_nothing(
     rows = await _rows(pool, _thread_id(config))
     values = (await graph.aget_state(config)).values
 
-    assert await compact_thread(graph, _thread_id(config)) == "compacted"
+    # Nothing to compact, so the sweep does not even read the state.
+    with patch.object(thread_compaction, "_read_thread", side_effect=AssertionError("state was read")):
+        assert await compact_thread(graph, _thread_id(config)) == "skipped_unchanged"
 
     assert await _rows(pool, _thread_id(config)) == rows
+    assert (await graph.aget_state(config)).values == values
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_a_compacted_thread_that_ran_again_is_compacted_again(
+    pool: Pool, thread: tuple[AsyncPostgresSaver, RunnableConfig]
+) -> None:
+    saver, config = thread
+    graph = _agent_graph(saver)
+    await _run_turns(graph, config, 5)
+    await compact_thread(graph, _thread_id(config))
+    await _run_turns(graph, config, 1)
+    values = (await graph.aget_state(config)).values
+
+    assert await compact_thread(graph, _thread_id(config)) == "compacted"
+
+    assert (await _rows(pool, _thread_id(config)))["checkpoints.root"] == 1
     assert (await graph.aget_state(config)).values == values
 
 
@@ -508,3 +531,35 @@ async def test_a_change_in_pending_work_rolls_back(
         assert await compact_thread(graph, _thread_id(config)) == "verify_failed"
 
     assert await _rows(pool, _thread_id(config)) == rows
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_a_run_naming_a_compacted_away_checkpoint_continues_from_the_latest_state(
+    pool: Pool, thread: tuple[AsyncPostgresSaver, RunnableConfig]
+) -> None:
+    """A browser tab that missed a run still holds an older checkpoint id; compaction deletes it."""
+    saver, config = thread
+    graph = _agent_graph(saver)
+    await _run_turns(graph, config, 3)
+    history = [snapshot async for snapshot in graph.aget_state_history(config)]
+    stale_id = history[len(history) // 2].config["configurable"]["checkpoint_id"]
+    await _run_turns(graph, config, 2)
+    before = (await graph.aget_state(config)).values
+    await compact_thread(graph, _thread_id(config))
+    run_config: dict[str, Any] = {
+        "configurable": {"thread_id": _thread_id(config), "checkpoint_ns": "", "checkpoint_id": stale_id}
+    }
+    job = RunJob(
+        identity=RunIdentity(run_id=str(uuid4()), thread_id=_thread_id(config), graph_id="agent"),
+        user=User(identity="user-1"),
+        execution=RunExecution(input_data={"messages": []}),
+    )
+
+    await _drop_missing_checkpoint(graph, run_config, job)
+    await graph.ainvoke({"messages": []}, run_config)
+
+    assert "checkpoint_id" not in run_config["configurable"]
+    after = (await graph.aget_state(config)).values
+    assert after["messages"] == before["messages"] + ["ai-6", "tool-6", "sub-6"]
+    assert after["turns"] == 6
