@@ -127,6 +127,39 @@ def _compact_message(message: Any) -> dict[str, Any]:
     return compact
 
 
+def _final_response(values: Any, started_at: datetime) -> str | None:
+    """Only the terminal assistant message from this turn can be a final answer."""
+    messages = values.get("messages") if isinstance(values, dict) else None
+    if not isinstance(messages, list) or not messages:
+        return None
+    last = messages[-1]
+    if _get_message_field(last, "type") != "ai" or _get_message_field(last, "tool_calls"):
+        return None
+    created = (_get_additional_kwargs(last) or {}).get("created_at")
+    if not isinstance(created, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(created)
+    except ValueError:
+        return None
+    if timestamp.tzinfo is None or timestamp < started_at:
+        return None
+    content = _get_message_field(last, "content")
+    if isinstance(content, str):
+        return content or None
+    if isinstance(content, list):
+        return (
+            "".join(
+                block if isinstance(block, str) else block["text"]
+                for block in content
+                if isinstance(block, str)
+                or (isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
+            )
+            or None
+        )
+    return None
+
+
 def compact_values(values: Any) -> dict[str, Any]:
     """Reduce a run's final state to what the app reads from the webhook.
 
@@ -205,6 +238,7 @@ class WebhookService:
         max_retries: int = 3,
         org_id: str | None = None,
         compact: bool = False,
+        run_started_at: datetime | None = None,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -238,6 +272,7 @@ class WebhookService:
 
         # Serialize output to ensure JSON compatibility
         serialized_output = None
+        ended_at = datetime.now(UTC).isoformat()
         if output is not None:
             try:
                 serialized_output = serializer.serialize(output)
@@ -249,6 +284,7 @@ class WebhookService:
                     "error": "Output serialization failed",
                     "original_type": str(type(output)),
                 }
+        final_response = _final_response(serialized_output, run_started_at) if run_started_at else None
         if compact:
             serialized_output = compact_values(serialized_output)
 
@@ -258,6 +294,8 @@ class WebhookService:
             "thread_id": thread_id,
             "status": status,
             "values": serialized_output,
+            "ended_at": ended_at,
+            "final_response": final_response,
         }
 
         # Add error message if failed
@@ -398,6 +436,7 @@ async def send_run_webhook(
     error_message: str | None = None,
     org_id: str | None = None,
     compact: bool = False,
+    run_started_at: datetime | None = None,
 ) -> None:
     """
     Convenience function to send run completion webhook.
@@ -415,6 +454,7 @@ async def send_run_webhook(
                 error_message=error_message,
                 org_id=org_id,
                 compact=compact,
+                run_started_at=run_started_at,
             )
         )
         _inflight_webhook_tasks.add(task)

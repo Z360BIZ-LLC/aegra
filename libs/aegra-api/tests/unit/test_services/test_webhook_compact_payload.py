@@ -14,6 +14,7 @@ compare those fields, so dropping one the app depends on fails here.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -117,7 +118,9 @@ def deep_agent_state(turns: int = 3, content_size: int = 2_000) -> dict[str, Any
     }
 
 
-async def send(output: dict[str, Any] | None, *, compact: bool, status: str = "success") -> dict[str, Any]:
+async def send(
+    output: dict[str, Any] | None, *, compact: bool, status: str = "success", started: datetime | None = None
+) -> dict[str, Any]:
     """Send one webhook through the real service and return the JSON it posted."""
     service = WebhookService()
     response = MagicMock(status_code=200)
@@ -131,6 +134,7 @@ async def send(output: dict[str, Any] | None, *, compact: bool, status: str = "s
             status=status,
             output=output,
             compact=compact,
+            run_started_at=started,
         )
     return service.client.post.await_args.kwargs["json"]
 
@@ -309,3 +313,20 @@ class TestWhichRunsAreCompacted:
         await _send_run_webhook(_job("deep_agent"), "success", {})
 
         assert sent.await_args.kwargs["compact"] is False
+
+
+async def test_only_current_final_text_survives_compaction() -> None:
+    started = datetime(2026, 1, 1, tzinfo=UTC)
+    answer = AIMessage(
+        content=[{"type": "text", "text": "Hello"}, {"type": "reasoning", "reasoning": "private"}, " world"],
+        additional_kwargs={"created_at": started.isoformat()},
+    )
+    output = {"messages": [HumanMessage(content="private"), answer]}
+    payload = await send(output, compact=True, started=started)
+    assert payload["final_response"] == "Hello world"
+    assert datetime.fromisoformat(payload["ended_at"]) >= started
+    assert "private" not in json.dumps(payload)
+    stale = await send(output, compact=True, started=started.replace(year=2027))
+    assert stale["final_response"] is None
+    output["messages"].append(HumanMessage(content="next turn"))
+    assert (await send(output, compact=True, started=started))["final_response"] is None
