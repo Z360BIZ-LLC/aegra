@@ -68,6 +68,26 @@ def resolve_org_id(config: Mapping[str, Any] | None, run_metadata: Mapping[str, 
     return _coerce_org_id((run_metadata or {}).get(key))
 
 
+def limited_org_id(config: Mapping[str, Any] | None, run_metadata: Mapping[str, Any] | None = None) -> str | None:
+    """Return the org whose capacity this run counts against, or None when it is exempt.
+
+    A run whose trigger is in ORG_RUN_LIMIT_EXEMPT_TRIGGERS is one a person is
+    waiting on: it never queues behind the org's backlog and takes no slot.
+    """
+    if is_exempt_trigger(run_metadata):
+        return None
+    return resolve_org_id(config, run_metadata)
+
+
+def is_exempt_trigger(run_metadata: Mapping[str, Any] | None) -> bool:
+    """True when the run's metadata names a trigger listed as exempt."""
+    exempt = settings.run_limits.exempt_triggers
+    if not exempt:
+        return False
+    trigger = (run_metadata or {}).get(settings.run_limits.ORG_RUN_TRIGGER_METADATA_KEY)
+    return isinstance(trigger, str) and trigger.strip() in exempt
+
+
 def _coerce_org_id(value: Any) -> str | None:
     """Normalize an org identifier to a non-empty string, or None."""
     if isinstance(value, bool):

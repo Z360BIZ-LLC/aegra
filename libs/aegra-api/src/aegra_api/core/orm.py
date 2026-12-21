@@ -206,8 +206,8 @@ class Run(Base):
     claimed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
 
-    # Tenant key for per-organization concurrency limits, resolved at run
-    # creation. NULL means "no tenant" and is exempt from limits.
+    # Tenant whose concurrency limit the run counts against, resolved at run creation.
+    # NULL (no tenant, or an exempt trigger) means the run is never limited.
     org_id: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     multitask_strategy: Mapped[str] = mapped_column(

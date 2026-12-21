@@ -367,6 +367,12 @@ The tenant key comes from the run's `config.configurable.org_id` (rename via
 `ORG_ID_CONFIG_KEY`). Runs without one are exempt rather than sharing a single
 anonymous bucket, which would let one caller starve the quota for everyone.
 
+Runs a person is waiting on can skip the limit entirely: list their run-metadata
+trigger values in `ORG_RUN_LIMIT_EXEMPT_TRIGGERS` (matched against
+`metadata.trigger`, rename via `ORG_RUN_TRIGGER_METADATA_KEY`). Such a run never
+waits for an org slot and does not count toward the org's total. It still waits
+behind older runs on its own thread, since one thread runs one run at a time.
+
 Capacity is counted from the runs table rather than an incrementing counter: a
 crashed worker's lease expires and the reaper resets its row, so the count
 self-heals where a counter would leak a slot permanently. The promoter applies
@@ -387,6 +393,8 @@ FIFO without letting one full organization consume every promotion batch.
 | `ORG_RUN_LIMIT_OVERRIDES` | `` | JSON per-org overrides, e.g. `{"acme": 40}` |
 | `ORG_RUN_MAX_QUEUE_WAIT_SECONDS` | `9000` | Queue wait before a run is failed (150 min) |
 | `ORG_ID_CONFIG_KEY` | `org_id` | Key holding the tenant id in `config.configurable` |
+| `ORG_RUN_LIMIT_EXEMPT_TRIGGERS` | `` | Comma-separated `metadata.trigger` values that are never limited |
+| `ORG_RUN_TRIGGER_METADATA_KEY` | `trigger` | Run-metadata key `ORG_RUN_LIMIT_EXEMPT_TRIGGERS` matches |
 | `ORG_RUN_PROMOTER_INTERVAL_SECONDS` | `2.0` | How often freed capacity is checked |
 | `ORG_RUN_PROMOTER_BATCH_SIZE` | `100` | Runs dispatched per promoter pass |
 

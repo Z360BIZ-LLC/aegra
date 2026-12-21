@@ -27,6 +27,7 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import Run, RunCreate, RunStatus, User
 from aegra_api.models.runs import RunSelectField
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run, update_thread_metadata
+from aegra_api.settings import settings
 
 
 class TestRunsEndpoints:
@@ -149,6 +150,47 @@ class TestRunsEndpoints:
             mock_submit.assert_awaited_once()
             job = mock_submit.await_args.args[0]
             assert job.behavior.multitask_strategy == "enqueue"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("trigger", "stored_org"),
+        [("user_message", None), ("wakeup", "7-z360"), (None, "7-z360")],
+    )
+    async def test_create_run_stores_no_org_for_an_exempt_trigger(
+        self,
+        mock_user: User,
+        mock_session: AsyncMock,
+        sample_assistant: AssistantORM,
+        monkeypatch: pytest.MonkeyPatch,
+        trigger: str | None,
+        stored_org: str | None,
+    ) -> None:
+        """A run a person is waiting on is stored without an org, so the limit never holds it."""
+        monkeypatch.setattr(settings.run_limits, "ORG_RUN_LIMIT_EXEMPT_TRIGGERS", "user_message,user_resume")
+        request = RunCreate(
+            assistant_id="test-assistant",
+            input={"message": "hello"},
+            config={"configurable": {"org_id": "7-z360"}},
+            metadata={"trigger": trigger} if trigger else None,
+        )
+
+        with (
+            patch("aegra_api.services.run_preparation._validate_resume_command", new_callable=AsyncMock),
+            patch("aegra_api.services.run_preparation.get_langgraph_service") as mock_lg_service,
+            patch("aegra_api.services.run_preparation.resolve_assistant_id", return_value="test-assistant"),
+            patch("aegra_api.services.run_preparation.update_thread_metadata", new_callable=AsyncMock),
+            patch("aegra_api.services.run_preparation.set_thread_status", new_callable=AsyncMock),
+            patch("aegra_api.services.run_preparation.lock_thread", new_callable=AsyncMock),
+            patch("aegra_api.services.run_preparation.executor.submit", new_callable=AsyncMock),
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_lg_service.return_value.list_graphs.return_value = ["test-graph"]
+            mock_session.scalar.side_effect = [None, sample_assistant]
+
+            await create_run("test-thread-123", request, mock_user, mock_session)
+
+        run_orm = mock_session.add.call_args.args[0]
+        assert run_orm.org_id == stored_org
 
     @pytest.mark.asyncio
     async def test_concurrent_creation_holds_thread_lock_through_commit(

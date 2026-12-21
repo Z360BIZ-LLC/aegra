@@ -33,7 +33,7 @@ from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_admission import lock_thread
-from aegra_api.services.run_limits import resolve_org_id
+from aegra_api.services.run_limits import limited_org_id
 from aegra_api.services.run_status import set_thread_status
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
@@ -434,7 +434,7 @@ async def _prepare_run(
         config=config,
         context=context,
         user_id=user.identity,
-        org_id=resolve_org_id(config, request.metadata),
+        org_id=limited_org_id(config, request.metadata),
         multitask_strategy=effective_strategy,
         created_at=now,
         updated_at=now,

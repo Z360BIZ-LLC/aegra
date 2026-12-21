@@ -163,6 +163,7 @@ e2e-run-limits:
 	export ORG_RUN_LIMIT_MODE=enforce ORG_MAX_CONCURRENT_RUNS=$(RUN_LIMITS_CEILING); \
 	export ORG_RUN_PROMOTER_INTERVAL_SECONDS=1 SLEEP_GRAPH_SECONDS=6; \
 	export AEGRA_E2E_ORG_RUN_LIMIT=$(RUN_LIMITS_CEILING); \
+	export ORG_RUN_LIMIT_EXEMPT_TRIGGERS=user_message AEGRA_E2E_EXEMPT_TRIGGER=user_message; \
 	if [ -n "$(REDIS)" ]; then \
 		export REDIS_BROKER_ENABLED=true WORKER_COUNT=2 N_JOBS_PER_WORKER=10; \
 		export REDIS_URL=redis://localhost:$$(docker compose port redis 6379 | cut -d: -f2)/3; \
@@ -178,6 +179,7 @@ e2e-run-limits:
 	done; \
 	rc=0; \
 	SERVER_URL=http://127.0.0.1:$(RUN_LIMITS_PORT) AEGRA_E2E_ORG_RUN_LIMIT=$(RUN_LIMITS_CEILING) \
+		AEGRA_E2E_EXEMPT_TRIGGER=user_message \
 		uv run --package aegra-api pytest libs/aegra-api/tests/e2e/test_runs/test_org_run_limits.py -v --tb=short || rc=$$?; \
 	kill $$(cat /tmp/aegra-run-limits.pid) 2>/dev/null || true; \
 	rm -f /tmp/aegra-run-limits.pid; \
