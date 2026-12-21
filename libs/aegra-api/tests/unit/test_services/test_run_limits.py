@@ -8,6 +8,7 @@ from aegra_api.services import run_limits
 from aegra_api.services.run_limits import (
     LimitDecision,
     limit_for,
+    limited_org_id,
     max_limit,
     resolve_org_id,
 )
@@ -76,6 +77,43 @@ class TestResolveOrgId:
     def test_honours_configured_key_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(settings.run_limits, "ORG_ID_CONFIG_KEY", "tenant")
         assert resolve_org_id({"configurable": {"tenant": ORG}}) == ORG
+
+
+class TestLimitedOrgId:
+    CONFIG = {"configurable": {"org_id": ORG}}
+
+    @pytest.fixture(autouse=True)
+    def exempt_frontend(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.run_limits, "ORG_RUN_LIMIT_EXEMPT_TRIGGERS", "user_message, user_resume")
+        monkeypatch.setattr(settings.run_limits, "ORG_RUN_TRIGGER_METADATA_KEY", "trigger")
+
+    @pytest.mark.parametrize("trigger", ["user_message", "user_resume", " user_message "])
+    def test_exempt_trigger_is_not_limited(self, trigger: str) -> None:
+        assert limited_org_id(self.CONFIG, {"trigger": trigger}) is None
+
+    @pytest.mark.parametrize("trigger", ["wakeup", "agent_dispatch", "inbox_message", "User_Message", ""])
+    def test_other_triggers_count_against_the_org(self, trigger: str) -> None:
+        assert limited_org_id(self.CONFIG, {"trigger": trigger}) == ORG
+
+    def test_run_without_a_trigger_counts_against_the_org(self) -> None:
+        assert limited_org_id(self.CONFIG, {}) == ORG
+        assert limited_org_id(self.CONFIG, None) == ORG
+
+    def test_non_string_trigger_counts_against_the_org(self) -> None:
+        assert limited_org_id(self.CONFIG, {"trigger": ["user_message"]}) == ORG
+
+    def test_nothing_is_exempt_when_the_list_is_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.run_limits, "ORG_RUN_LIMIT_EXEMPT_TRIGGERS", " , ")
+        assert limited_org_id(self.CONFIG, {"trigger": "user_message"}) == ORG
+
+    def test_honours_configured_metadata_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.run_limits, "ORG_RUN_TRIGGER_METADATA_KEY", "source")
+        assert limited_org_id(self.CONFIG, {"source": "user_message"}) is None
+        assert limited_org_id(self.CONFIG, {"trigger": "user_message"}) == ORG
+
+    def test_exempt_run_still_resolves_its_tenant(self) -> None:
+        """The completion webhook names the tenant through resolve_org_id, exempt or not."""
+        assert resolve_org_id(self.CONFIG, {"trigger": "user_message"}) == ORG
 
 
 class TestLimitLookup:

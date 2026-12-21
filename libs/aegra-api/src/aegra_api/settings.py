@@ -483,6 +483,12 @@ def _parse_limit_overrides(raw: str) -> dict[str, int]:
     return {str(org): int(limit) for org, limit in parsed.items()}
 
 
+@lru_cache(maxsize=8)
+def _parse_exempt_triggers(raw: str) -> frozenset[str]:
+    """Split the comma-separated exempt trigger list, dropping blanks."""
+    return frozenset(value.strip() for value in raw.split(",") if value.strip())
+
+
 class RunLimitSettings(EnvBase):
     """Per-organization concurrent run limits.
 
@@ -506,6 +512,11 @@ class RunLimitSettings(EnvBase):
     # Where to find the tenant key inside the run's config.configurable.
     # Kept configurable so the module isn't tied to one deployment's schema.
     ORG_ID_CONFIG_KEY: str = "org_id"
+    # Comma-separated run-metadata trigger values that skip the limit and take no org slot,
+    # for runs a person is waiting on, e.g. "user_message,user_resume".
+    ORG_RUN_LIMIT_EXEMPT_TRIGGERS: str = ""
+    # Run-metadata key holding the trigger that ORG_RUN_LIMIT_EXEMPT_TRIGGERS matches.
+    ORG_RUN_TRIGGER_METADATA_KEY: str = "trigger"
     ORG_RUN_PROMOTER_INTERVAL_SECONDS: float = 2.0
     ORG_RUN_PROMOTER_BATCH_SIZE: int = 100
 
@@ -530,6 +541,12 @@ class RunLimitSettings(EnvBase):
         run, so an uncached parse would run hundreds of times per tick.
         """
         return _parse_limit_overrides(self.ORG_RUN_LIMIT_OVERRIDES)
+
+    @computed_field
+    @property
+    def exempt_triggers(self) -> frozenset[str]:
+        """Parse ORG_RUN_LIMIT_EXEMPT_TRIGGERS into a set."""
+        return _parse_exempt_triggers(self.ORG_RUN_LIMIT_EXEMPT_TRIGGERS)
 
     @model_validator(mode="after")
     def _validate(self) -> "RunLimitSettings":
