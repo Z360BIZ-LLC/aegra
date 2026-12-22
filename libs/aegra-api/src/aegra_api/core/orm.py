@@ -142,8 +142,8 @@ class AssistantVersion(Base):
 
 
 # Run columns every terminal write clears. ``execution_params`` rebuilds the job
-# for the worker claim, the lease reaper and the queue-expiry check, which act on
-# pending or running runs only. SQL NULL, not JSON ``null``: the column is JSONB.
+# for the worker claim and the lease reaper, which act on pending or running
+# runs only. SQL NULL, not JSON ``null``: the column is JSONB.
 TERMINAL_RUN_CLEARED_COLUMNS: dict[str, Any] = {"execution_params": null()}
 
 

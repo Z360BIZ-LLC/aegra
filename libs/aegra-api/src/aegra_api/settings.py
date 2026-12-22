@@ -506,9 +506,10 @@ class RunLimitSettings(EnvBase):
     # JSON object of per-org overrides, e.g. '{"7-z360": 40}'. Orgs absent
     # from the map use ORG_MAX_CONCURRENT_RUNS.
     ORG_RUN_LIMIT_OVERRIDES: str = ""
-    # A run queued longer than this is failed rather than started against a
-    # conversation that has long since moved on.
-    ORG_RUN_MAX_QUEUE_WAIT_SECONDS: int = 9000
+    # A run held by the limit longer than this is logged and counted
+    # (OrgRunQueueOverdue) for an alarm. It is never failed: it still starts
+    # when a slot frees.
+    ORG_RUN_QUEUE_WAIT_ALERT_SECONDS: int = 9000
     # Where to find the tenant key inside the run's config.configurable.
     # Kept configurable so the module isn't tied to one deployment's schema.
     ORG_ID_CONFIG_KEY: str = "org_id"
@@ -556,9 +557,9 @@ class RunLimitSettings(EnvBase):
             raise ValueError(f"ORG_RUN_LIMIT_MODE must be one of {valid_modes}, got {self.ORG_RUN_LIMIT_MODE!r}")
         if self.ORG_MAX_CONCURRENT_RUNS <= 0:
             raise ValueError(f"ORG_MAX_CONCURRENT_RUNS must be greater than 0, got {self.ORG_MAX_CONCURRENT_RUNS}")
-        if self.ORG_RUN_MAX_QUEUE_WAIT_SECONDS <= 0:
+        if self.ORG_RUN_QUEUE_WAIT_ALERT_SECONDS <= 0:
             raise ValueError(
-                f"ORG_RUN_MAX_QUEUE_WAIT_SECONDS must be greater than 0, got {self.ORG_RUN_MAX_QUEUE_WAIT_SECONDS}"
+                f"ORG_RUN_QUEUE_WAIT_ALERT_SECONDS must be greater than 0, got {self.ORG_RUN_QUEUE_WAIT_ALERT_SECONDS}"
             )
         if self.ORG_RUN_PROMOTER_INTERVAL_SECONDS <= 0:
             raise ValueError(

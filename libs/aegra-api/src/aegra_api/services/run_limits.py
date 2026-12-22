@@ -23,11 +23,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from aegra_api.core.orm import TERMINAL_RUN_CLEARED_COLUMNS
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.settings import settings
 
@@ -195,39 +194,36 @@ async def active_counts_by_org(session: AsyncSession) -> dict[str, int]:
 
 
 @dataclass(frozen=True, slots=True)
-class ExpiredRun:
-    """A queued run that waited too long, detached from its session.
+class OverdueRun:
+    """A run still queued behind its org's limit past the alert threshold.
 
-    Plain values rather than a live ORM row: the promoter acts on these after
-    the reading session has closed, and a lazily-loaded attribute would raise
-    ``DetachedInstanceError`` the moment someone defers a column.
+    Plain values rather than a live ORM row, so the promoter can log them after
+    the reading session has closed.
     """
 
     run_id: str
     thread_id: str
-    user_id: str
     org_id: str | None
-    webhook_url: str | None
+    waited_seconds: int
 
 
-async def find_expired_queued_runs(session: AsyncSession, *, batch_size: int) -> list[ExpiredRun]:
-    """Return runs that have waited in the queue past the maximum wait.
+async def find_overdue_queued_runs(session: AsyncSession, *, batch_size: int) -> list[OverdueRun]:
+    """Return org-blocked runs queued longer than ``ORG_RUN_QUEUE_WAIT_ALERT_SECONDS``, oldest first.
 
-    A run that starts hours late would answer a conversation that has long
-    since moved on, so these are failed rather than eventually executed.
+    Overdue runs are only reported, never failed: a queued run always starts
+    eventually, and a wait this long means something upstream needs a look.
 
-    Scoped to tenant runs: only they can be held by the ceiling, and expiring
-    an exempt run would be an unrelated global "pending too long" policy
-    reported under a limit that never applied to it.
+    Scoped to tenant runs: only they can be held by the ceiling. The wait is
+    measured from ``pending_reason_at``, when the run was first held by the limit.
     """
-    cutoff = datetime.now(UTC) - timedelta(seconds=settings.run_limits.ORG_RUN_MAX_QUEUE_WAIT_SECONDS)
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(seconds=settings.run_limits.ORG_RUN_QUEUE_WAIT_ALERT_SECONDS)
     stmt = (
         select(
             RunORM.run_id,
             RunORM.thread_id,
-            RunORM.user_id,
             RunORM.org_id,
-            RunORM.execution_params,
+            RunORM.pending_reason_at,
         )
         .where(
             RunORM.status == "pending",
@@ -240,47 +236,11 @@ async def find_expired_queued_runs(session: AsyncSession, *, batch_size: int) ->
     )
     result = await session.execute(stmt)
     return [
-        ExpiredRun(
+        OverdueRun(
             run_id=run_id,
             thread_id=thread_id,
-            user_id=user_id,
             org_id=org_id,
-            webhook_url=_webhook_url_from(execution_params),
+            waited_seconds=int((now - held_since).total_seconds()),
         )
-        for run_id, thread_id, user_id, org_id, execution_params in result.all()
+        for run_id, thread_id, org_id, held_since in result.all()
     ]
-
-
-def _webhook_url_from(execution_params: dict[str, Any] | None) -> str | None:
-    """Read the caller's webhook URL out of persisted execution params."""
-    behavior = (execution_params or {}).get("behavior")
-    if not isinstance(behavior, Mapping):
-        return None
-    url = behavior.get("webhook_url")
-    return url if isinstance(url, str) and url else None
-
-
-async def claim_expired_run(session: AsyncSession, run_id: str, *, error: str) -> bool:
-    """Mark one overdue run as failed, returning False if it is no longer ours.
-
-    Conditional on the run still being queued, which closes two holes: a run a
-    worker claimed since the scan must not be flipped to ``error`` while it
-    executes, and with a promoter on every pod only one may win the row and
-    send the webhook.
-    """
-    result = await session.execute(
-        update(RunORM)
-        .where(
-            RunORM.run_id == run_id,
-            RunORM.status == "pending",
-            RunORM.claimed_by.is_(None),
-            RunORM.pending_reason == "org",
-        )
-        .values(
-            status="error",
-            error_message=error,
-            updated_at=datetime.now(UTC),
-            **TERMINAL_RUN_CLEARED_COLUMNS,
-        )
-    )
-    return bool(result.rowcount)  # type: ignore[union-attr]

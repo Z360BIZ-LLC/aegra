@@ -113,8 +113,8 @@ async def coalesce_into_waiting_run(
     The caller must hold the thread's advisory lock (``lock_thread``), which
     run admission also takes before starting a run, so the waiting run cannot
     start between the check and the update. The update is still conditional on
-    the run being pending and unclaimed, since cancellation and queue-expiry do
-    not take that lock. Returns the updated waiting run, or None when the new
+    the run being pending and unclaimed, since cancellation does not take
+    that lock. Returns the updated waiting run, or None when the new
     run has to queue on its own. Does not commit.
     """
     if not is_coalescable(execution_params):

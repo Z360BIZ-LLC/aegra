@@ -164,7 +164,7 @@ than rejected. See the [worker architecture guide](/guides/worker-architecture).
 | `ORG_RUN_LIMIT_MODE` | `off` | `off` disables the feature, `shadow` emits metrics without gating, `enforce` holds over-limit runs |
 | `ORG_MAX_CONCURRENT_RUNS` | `20` | Concurrent runs allowed per organization |
 | `ORG_RUN_LIMIT_OVERRIDES` | `` | JSON object of per-org overrides, e.g. `{"acme": 40}`. Orgs not listed use `ORG_MAX_CONCURRENT_RUNS` |
-| `ORG_RUN_MAX_QUEUE_WAIT_SECONDS` | `9000` | A run queued longer than this is failed rather than started late (150 minutes) |
+| `ORG_RUN_QUEUE_WAIT_ALERT_SECONDS` | `9000` | A run held by the limit longer than this is logged and counted in `OrgRunQueueOverdue` (150 minutes). It is never failed |
 | `ORG_ID_CONFIG_KEY` | `org_id` | Key holding the tenant id inside the run's `config.configurable` |
 | `ORG_RUN_PROMOTER_INTERVAL_SECONDS` | `2.0` | How often the promoter looks for freed capacity |
 | `ORG_RUN_PROMOTER_BATCH_SIZE` | `100` | Maximum runs dispatched per promoter pass |
