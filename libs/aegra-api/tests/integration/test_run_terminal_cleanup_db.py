@@ -21,7 +21,6 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import User
 from aegra_api.services.lease_reaper import LeaseReaper
-from aegra_api.services.run_limits import claim_expired_run
 from aegra_api.services.run_status import finalize_run, interrupt_unowned_run
 from aegra_api.services.run_waiters import read_run_result
 from aegra_api.settings import settings
@@ -194,25 +193,6 @@ async def test_reconciling_an_unowned_run_drops_its_job(maker: Maker) -> None:
     assert interrupted is True
     row = await _row(maker, run_id)
     assert row["status"] == "interrupted"
-    assert row["params_is_null"] is True
-
-
-@pytest.mark.asyncio
-async def test_expiring_a_queued_run_drops_its_job(maker: Maker) -> None:
-    _, run_id = await _seed(
-        maker,
-        status="pending",
-        pending_reason="org",
-        pending_reason_at=datetime.now(UTC) - timedelta(hours=2),
-    )
-
-    async with maker() as session:
-        claimed = await claim_expired_run(session, run_id, error="queued too long")
-        await session.commit()
-
-    assert claimed is True
-    row = await _row(maker, run_id)
-    assert row["status"] == "error"
     assert row["params_is_null"] is True
 
 

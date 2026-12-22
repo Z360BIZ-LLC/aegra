@@ -6,11 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from aegra_api.services import run_promoter as mod
-from aegra_api.services.run_limits import ExpiredRun
+from aegra_api.services.run_limits import OverdueRun
 from aegra_api.services.run_promoter import RunPromoter
 from aegra_api.services.run_queue_signal import RunQueueSignal
-
-WEBHOOK = "https://app.example.test/webhooks/ai/run"
 
 
 @pytest.fixture(autouse=True)
@@ -33,39 +31,44 @@ def promote_calls(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 
 @pytest.fixture
-def terminal_calls(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
-    """Capture the expiry claim and the webhook it guards. Claim wins by default."""
-    claim = AsyncMock(return_value=True)
-    webhook = AsyncMock()
-    monkeypatch.setattr(mod.run_limits, "claim_expired_run", claim)
-    monkeypatch.setattr(mod, "set_thread_status_if_no_active_runs", AsyncMock())
-    monkeypatch.setattr(mod, "send_run_webhook", webhook)
-    return claim, webhook
+def metrics(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Capture emitted CloudWatch metrics."""
+    emit = MagicMock()
+    monkeypatch.setattr(mod, "emit_metric", emit)
+    return emit
+
+
+@pytest.fixture
+def warnings(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Capture the promoter's warning log lines."""
+    warning = MagicMock()
+    monkeypatch.setattr(mod.logger, "warning", warning)
+    return warning
 
 
 def _patch_lookups(
     monkeypatch: pytest.MonkeyPatch,
     *,
     promotable: list[str] | None = None,
-    expired: list[object] | None = None,
-) -> None:
+    overdue: list[OverdueRun] | None = None,
+) -> AsyncMock:
     monkeypatch.setattr(mod, "find_promotable_runs", AsyncMock(return_value=promotable or []))
-    monkeypatch.setattr(mod.run_limits, "find_expired_queued_runs", AsyncMock(return_value=expired or []))
+    find_overdue = AsyncMock(return_value=overdue or [])
+    monkeypatch.setattr(mod.run_limits, "find_overdue_queued_runs", find_overdue)
+    return find_overdue
 
 
-def _expired(*, run_id: str = "run-1", webhook_url: str | None = WEBHOOK) -> ExpiredRun:
-    return ExpiredRun(
-        run_id=run_id,
-        thread_id="thread-1",
-        user_id="user-1",
-        org_id="7-z360",
-        webhook_url=webhook_url,
-    )
+def _overdue(*, run_id: str = "run-1", waited_seconds: int = 9600) -> OverdueRun:
+    return OverdueRun(run_id=run_id, thread_id="thread-1", org_id="7-z360", waited_seconds=waited_seconds)
+
+
+def _overdue_counts(metrics: MagicMock) -> list[int]:
+    return [c.args[1] for c in metrics.call_args_list if c.args[0] == "OrgRunQueueOverdue"]
 
 
 class TestPromotion:
     async def test_dispatches_every_promotable_run(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
+        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, metrics: MagicMock
     ) -> None:
         _patch_lookups(monkeypatch, promotable=["run-1", "run-2"])
 
@@ -74,7 +77,7 @@ class TestPromotion:
         assert [call.args[0] for call in promote_calls.await_args_list] == ["run-1", "run-2"]
 
     async def test_does_nothing_when_queue_is_empty(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
+        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, metrics: MagicMock
     ) -> None:
         _patch_lookups(monkeypatch)
 
@@ -83,7 +86,7 @@ class TestPromotion:
         promote_calls.assert_not_awaited()
 
     async def test_one_failed_dispatch_does_not_abort_the_batch(
-        self, monkeypatch: pytest.MonkeyPatch, terminal_calls: tuple
+        self, monkeypatch: pytest.MonkeyPatch, metrics: MagicMock
     ) -> None:
         """A run that fails to dispatch stays queued; the rest still go."""
         promote = AsyncMock(side_effect=[RuntimeError("redis down"), None])
@@ -97,7 +100,7 @@ class TestPromotion:
     async def test_later_scan_retries_failed_delivery(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        terminal_calls: tuple,
+        metrics: MagicMock,
     ) -> None:
         promote = AsyncMock(side_effect=[RuntimeError("redis down"), None])
         monkeypatch.setattr(mod.executor, "promote", promote)
@@ -110,99 +113,92 @@ class TestPromotion:
         assert promote.await_count == 2
 
 
-class TestQueueExpiry:
-    async def test_expired_run_is_failed_and_webhooked(
+class TestOverdueQueuedRuns:
+    async def test_overdue_runs_are_counted_and_warned_about_but_not_touched(
         self,
         monkeypatch: pytest.MonkeyPatch,
         promote_calls: AsyncMock,
-        terminal_calls: tuple,
+        metrics: MagicMock,
+        warnings: MagicMock,
         _session_maker: AsyncMock,
     ) -> None:
-        claim, webhook = terminal_calls
-        notify = MagicMock()
-        monkeypatch.setattr(mod.run_queue_signal, "notify", notify)
-        _patch_lookups(monkeypatch, expired=[_expired()])
+        """A long wait raises the alarm; the run itself stays queued."""
+        _patch_lookups(monkeypatch, overdue=[_overdue(run_id="a"), _overdue(run_id="b")])
 
         await RunPromoter().tick()
 
-        assert claim.await_args.kwargs["error"] == mod._QUEUE_EXPIRY_ERROR
-        mod.set_thread_status_if_no_active_runs.assert_awaited_once_with(
-            _session_maker,
-            ["thread-1"],
-            "error",
-            user_id="user-1",
-        )
-        assert webhook.await_args.kwargs["status"] == "error"
-        assert webhook.await_args.kwargs["webhook_url"] == WEBHOOK
-        assert webhook.await_args.kwargs["error_message"] == mod._QUEUE_EXPIRY_ERROR
-        notify.assert_called_once()
+        assert _overdue_counts(metrics) == [2]
+        assert sorted(c.kwargs["run_id"] for c in warnings.call_args_list) == ["a", "b"]
+        _session_maker.commit.assert_not_awaited()
+        promote_calls.assert_not_awaited()
 
-    async def test_run_without_webhook_is_still_failed(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
+    async def test_each_run_is_warned_about_once_while_the_count_repeats(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        promote_calls: AsyncMock,
+        metrics: MagicMock,
+        warnings: MagicMock,
     ) -> None:
-        claim, webhook = terminal_calls
-        _patch_lookups(monkeypatch, expired=[_expired(webhook_url=None)])
+        promoter = RunPromoter()
+        _patch_lookups(monkeypatch, overdue=[_overdue(run_id="a")])
+        await promoter.tick()
+        _patch_lookups(monkeypatch, overdue=[_overdue(run_id="a"), _overdue(run_id="b")])
+        await promoter.tick()
+
+        assert _overdue_counts(metrics) == [1, 2]
+        assert [c.kwargs["run_id"] for c in warnings.call_args_list] == ["a", "b"]
+
+    async def test_a_run_that_waits_again_is_warned_about_again(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        promote_calls: AsyncMock,
+        metrics: MagicMock,
+        warnings: MagicMock,
+    ) -> None:
+        promoter = RunPromoter()
+        _patch_lookups(monkeypatch, overdue=[_overdue(run_id="a")])
+        await promoter.tick()
+        _patch_lookups(monkeypatch, overdue=[])
+        await promoter.tick()
+        _patch_lookups(monkeypatch, overdue=[_overdue(run_id="a")])
+        await promoter.tick()
+
+        assert warnings.call_count == 2
+
+    async def test_no_metric_while_nothing_is_overdue(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        promote_calls: AsyncMock,
+        metrics: MagicMock,
+        warnings: MagicMock,
+    ) -> None:
+        """No data lets the alarm return to OK once the queue drains."""
+        _patch_lookups(monkeypatch, overdue=[])
 
         await RunPromoter().tick()
 
-        claim.assert_awaited_once()
-        webhook.assert_not_awaited()
+        assert _overdue_counts(metrics) == []
+        warnings.assert_not_called()
 
-    async def test_expires_every_overdue_run(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
+    async def test_runs_promoted_this_tick_are_not_reported(
+        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, metrics: MagicMock
     ) -> None:
-        claim, _ = terminal_calls
-        _patch_lookups(monkeypatch, expired=[_expired(run_id="a"), _expired(run_id="b")])
-
-        await RunPromoter().tick()
-
-        assert claim.await_count == 2
-
-    async def test_no_webhook_when_the_run_started_before_we_expired_it(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
-    ) -> None:
-        """A worker can claim a run between the expiry scan and the update.
-
-        Losing the conditional claim must mean silence — otherwise a run that
-        is still executing gets a failure webhook and then a success one.
-        """
-        claim, webhook = terminal_calls
-        claim.return_value = False
-        _patch_lookups(monkeypatch, expired=[_expired()])
-
-        await RunPromoter().tick()
-
-        webhook.assert_not_awaited()
-
-    async def test_only_the_pod_that_wins_the_row_notifies(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
-    ) -> None:
-        """Every pod runs a promoter, so the loser must not double-notify."""
-        claim, webhook = terminal_calls
-        claim.side_effect = [True, False]
-        _patch_lookups(monkeypatch, expired=[_expired(run_id="a"), _expired(run_id="b")])
-
-        await RunPromoter().tick()
-
-        assert webhook.await_count == 1
-
-    async def test_expiry_runs_before_promotion(
-        self, monkeypatch: pytest.MonkeyPatch, promote_calls: AsyncMock, terminal_calls: tuple
-    ) -> None:
-        """Otherwise a doomed run can be dispatched moments before being killed."""
+        """Promotion runs first, so the overdue scan sees what is still queued after it."""
         order: list[str] = []
-        claim, _ = terminal_calls
-        claim.side_effect = lambda *a, **k: order.append("expire") or True
         monkeypatch.setattr(
             mod,
             "find_promotable_runs",
             AsyncMock(side_effect=lambda *a, **k: order.append("promote") or []),
         )
-        monkeypatch.setattr(mod.run_limits, "find_expired_queued_runs", AsyncMock(return_value=[_expired()]))
+        monkeypatch.setattr(
+            mod.run_limits,
+            "find_overdue_queued_runs",
+            AsyncMock(side_effect=lambda *a, **k: order.append("overdue") or []),
+        )
 
         await RunPromoter().tick()
 
-        assert order == ["expire", "promote"]
+        assert order == ["promote", "overdue"]
 
 
 class TestLifecycle:

@@ -1,5 +1,6 @@
 """Unit tests for per-organization run limits."""
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -153,31 +154,26 @@ class TestStaleRunsAreNotCounted:
         assert "created_at" in rendered
 
 
-class TestQueueExpiry:
-    async def test_only_org_blocked_runs_expire_from_reason_timestamp(
+class TestOverdueQueuedRuns:
+    async def test_only_org_blocked_runs_count_from_reason_timestamp(
         self,
         limits: None,
     ) -> None:
         session = _session(execute=[_result(rows=[])])
 
-        await run_limits.find_expired_queued_runs(session, batch_size=10)
+        await run_limits.find_overdue_queued_runs(session, batch_size=10)
 
         statement = str(session.execute.await_args.args[0])
         assert "pending_reason" in statement
         assert "pending_reason_at" in statement
         assert "created_at" not in statement
 
-    async def test_expiry_claim_is_guarded_by_org_reason(
-        self,
-        limits: None,
-    ) -> None:
-        session = _session(execute=[_result(rowcount=1)])
+    async def test_reports_how_long_each_run_has_waited(self, limits: None) -> None:
+        held_since = datetime.now(UTC) - timedelta(hours=3)
+        session = _session(execute=[_result(rows=[("run-1", "thread-1", ORG, held_since)])])
 
-        assert await run_limits.claim_expired_run(
-            session,
-            "run-1",
-            error="expired",
-        )
+        [run] = await run_limits.find_overdue_queued_runs(session, batch_size=10)
 
-        statement = str(session.execute.await_args.args[0])
-        assert "pending_reason" in statement
+        assert run.run_id == "run-1"
+        assert run.org_id == ORG
+        assert 3 * 3600 <= run.waited_seconds < 3 * 3600 + 60
