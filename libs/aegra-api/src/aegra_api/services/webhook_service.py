@@ -167,6 +167,35 @@ def _answer_text(message: Any) -> str:
     )
 
 
+def run_input_messages(data: Any) -> list[dict[str, Any]]:
+    """Keep only text and known event details from this run's input, never graph history."""
+    messages = data.get("messages") if isinstance(data, dict) else None
+    result = []
+    if not isinstance(messages, list):
+        return result
+    for message in messages:
+        kind = _get_message_field(message, "type") or _get_message_field(message, "role")
+        if kind in ("human", "user"):
+            if text := _answer_text(message):
+                result.append({"type": "human", "content": text})
+        elif kind == "tool" and _get_message_field(message, "name") == "event_triggered":
+            try:
+                event = json.loads(_answer_text(message))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                continue
+            metadata = event.get("metadata")
+            keys = ("source_thread_id", "prompt", "message_id", "conversation_id", "work_item_id", "stage_id")
+            details = {
+                key: metadata[key]
+                for key in keys
+                if isinstance(metadata, dict) and isinstance(metadata.get(key), (str, int))
+            }
+            result.append({"type": "tool", "content": {"event": event["event"], "metadata": details}})
+    return result
+
+
 def run_answer(values: Any, started_at: datetime) -> str | None:
     """What the agent answered in the run that started at ``started_at``, or None.
 
@@ -263,6 +292,8 @@ class WebhookService:
         org_id: str | None = None,
         compact: bool = False,
         final_response: str | None = None,
+        trigger: str | None = None,
+        input_messages: list[dict[str, Any]] | None = None,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -321,6 +352,8 @@ class WebhookService:
             "values": serialized_output,
             "ended_at": ended_at,
             "final_response": final_response,
+            "trigger": trigger,
+            "input_messages": input_messages or [],
         }
 
         # Add error message if failed
@@ -462,6 +495,8 @@ async def send_run_webhook(
     org_id: str | None = None,
     compact: bool = False,
     final_response: str | None = None,
+    trigger: str | None = None,
+    input_messages: list[dict[str, Any]] | None = None,
 ) -> None:
     """
     Convenience function to send run completion webhook.
@@ -480,6 +515,8 @@ async def send_run_webhook(
                 org_id=org_id,
                 compact=compact,
                 final_response=final_response,
+                trigger=trigger,
+                input_messages=input_messages,
             )
         )
         _inflight_webhook_tasks.add(task)

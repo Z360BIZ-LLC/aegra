@@ -36,7 +36,7 @@ from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.webhook_delivery import finish_executing
-from aegra_api.services.webhook_service import run_answer, send_run_webhook
+from aegra_api.services.webhook_service import run_answer, run_input_messages, send_run_webhook
 from aegra_api.settings import settings
 from aegra_api.utils.run_utils import map_command_to_langgraph
 
@@ -309,6 +309,8 @@ async def _send_run_webhook(
         org_id=resolve_org_id(job.execution.config, job.run_metadata),
         compact=job.identity.graph_id in settings.webhook.compact_graphs,
         final_response=final_response,
+        trigger=job.run_metadata.get("trigger"),
+        input_messages=run_input_messages(job.execution.input_data) if job.execution.command is None else [],
     )
 
 

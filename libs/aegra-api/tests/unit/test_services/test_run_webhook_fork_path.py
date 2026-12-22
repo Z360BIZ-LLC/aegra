@@ -41,6 +41,7 @@ async def _prepare(webhook: str | None = WEBHOOK) -> tuple[RunJob, RunORM]:
     session.scalar.return_value = _assistant()
     request = RunCreate(
         assistant_id="deep_agent",
+        metadata={"trigger": "user_message"},
         input={"messages": [{"role": "user", "content": "hi"}]},
         config={"configurable": {"org_id": "267"}},
         webhook=webhook,
@@ -120,6 +121,8 @@ async def test_finished_run_sends_one_fork_webhook_and_nothing_upstream() -> Non
         compact=True,
         # FINAL_VALUES has no timestamps, so it cannot be this run's answer.
         final_response=None,
+        trigger="user_message",
+        input_messages=[{"type": "human", "content": "hi"}],
     )
     dispatcher.submit.assert_not_called()
 
