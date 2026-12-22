@@ -1,0 +1,187 @@
+"""The answer a finished run sends in its completion webhook's ``final_response``.
+
+The Z360 app stores it per run so agents can look up what earlier runs answered.
+These tests drive ``execute_run`` with a graph's final state and check the text
+handed to the webhook sender: the agent's closing reply from this run, without
+commentary, reasoning, tool calls or earlier turns.
+"""
+
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+from aegra_api.models.auth import User
+from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
+from aegra_api.services.run_executor import _GraphResult, execute_run
+
+LONG_AGO = "2026-01-01T00:00:00+00:00"
+
+
+def _now() -> str:
+    """A stamp from inside the run: the fake graph builds its messages after the run starts."""
+    return datetime.now(UTC).isoformat()
+
+
+def human(text: str, stamp: str) -> dict[str, Any]:
+    return {"type": "human", "content": text, "additional_kwargs": {"created_at": stamp}}
+
+
+def ai(content: Any, stamp: str | None, tool_calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    kwargs = {"created_at": stamp} if stamp else {}
+    return {"type": "ai", "content": content, "tool_calls": tool_calls or [], "additional_kwargs": kwargs}
+
+
+def tool(text: str, stamp: str) -> dict[str, Any]:
+    return {"type": "tool", "content": text, "tool_call_id": "call-1", "additional_kwargs": {"created_at": stamp}}
+
+
+def tool_call(name: str) -> list[dict[str, Any]]:
+    return [{"id": "call-1", "name": name, "args": {}, "type": "tool_call"}]
+
+
+def _job() -> RunJob:
+    return RunJob(
+        identity=RunIdentity(run_id="run-1", thread_id="thread-1", graph_id="deep_agent"),
+        user=User(identity="org:267"),
+        execution=RunExecution(input_data={}, config={"configurable": {"org_id": "267"}}, context={}),
+        behavior=RunBehavior(webhook_url="https://staging.z360.biz/webhooks/ai/deep-agent/267/1/sig"),
+    )
+
+
+async def run_and_send(
+    build_messages: Any,
+    *,
+    streamed: bool = True,
+    interrupted: bool = False,
+) -> dict[str, Any]:
+    """Run ``execute_run`` to completion and return the kwargs the webhook sender got.
+
+    ``build_messages`` runs inside the fake graph, after the run has started, so
+    stamps it takes with ``_now()`` belong to this run. ``streamed=False`` is a
+    client that did not ask for ``values``: only the materialized state has them.
+    """
+
+    async def stream(_job: RunJob, result: _GraphResult) -> _GraphResult:
+        state = {"messages": build_messages()}
+        if streamed:
+            result.data = state
+        result.state_values = state
+        result.materialized = True
+        result.has_interrupt = interrupted
+        return result
+
+    with (
+        patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
+        patch("aegra_api.services.run_executor._stream_graph", stream),
+        patch("aegra_api.services.run_executor.finalize_run", AsyncMock(return_value=True)),
+        patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
+        patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+        patch("aegra_api.services.run_executor.streaming_service") as streaming,
+        patch("aegra_api.services.run_executor.flush_otel_spans"),
+        patch("aegra_api.services.run_executor.send_run_webhook", new_callable=AsyncMock) as send,
+    ):
+        streaming.cleanup_run = AsyncMock()
+        streaming.signal_run_error = AsyncMock()
+        await execute_run(_job())
+    send.assert_awaited_once()
+    return send.await_args.kwargs
+
+
+class TestTheAnswerIsSent:
+    async def test_a_plain_answer(self) -> None:
+        sent = await run_and_send(lambda: [human("Is she covered?", _now()), ai("Yes, until March.", _now())])
+
+        assert sent["status"] == "success"
+        assert sent["final_response"] == "Yes, until March."
+
+    async def test_text_blocks_without_reasoning_or_commentary(self) -> None:
+        """deep_agent's model writes ``commentary`` and ``final`` channels; only the
+        final one is the answer. Blocks are joined like LangChain's ``message.text``."""
+        content = [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
+            {"type": "text", "text": "Checking the numbers now.", "phase": "commentary"},
+            {"type": "text", "text": "root = Stack([", "phase": "final_answer"},
+            {"type": "text", "text": "answer])"},
+        ]
+        sent = await run_and_send(lambda: [human("Totals?", _now()), ai(content, _now())])
+
+        assert sent["final_response"] == "root = Stack([answer])"
+
+    async def test_tool_calls_and_their_commentary_are_left_out(self) -> None:
+        sent = await run_and_send(
+            lambda: [
+                human("Book her in", _now()),
+                ai("Looking for a slot.", _now(), tool_call("find_slots")),
+                tool("10:00, 14:00", _now()),
+                ai("Booked for 10:00.", _now()),
+            ]
+        )
+
+        assert sent["final_response"] == "Booked for 10:00."
+
+    async def test_an_answer_followed_by_a_wakeup_reminder_reply_keeps_both(self) -> None:
+        """deep_agent sends the agent back to the model once after it answered when
+        the run retired a pending wakeup; the reply to that must not replace the answer."""
+        sent = await run_and_send(
+            lambda: [
+                human("What is her copay?", _now()),
+                ai("Coverage is active until March; copay is $40.", _now()),
+                ai("", _now(), tool_call("event_triggered")),
+                tool("Your pending wakeup was retired.", _now()),
+                ai("No follow-up is needed.", _now()),
+            ]
+        )
+
+        assert sent["final_response"] == "Coverage is active until March; copay is $40.\n\nNo follow-up is needed."
+
+    async def test_a_client_that_did_not_stream_values_still_gets_the_answer(self) -> None:
+        sent = await run_and_send(lambda: [human("Hi", _now()), ai("Hello.", _now())], streamed=False)
+
+        assert sent["final_response"] == "Hello."
+
+
+class TestNoAnswerIsSent:
+    async def test_when_the_last_message_is_from_an_earlier_run(self) -> None:
+        sent = await run_and_send(lambda: [human("Hi", LONG_AGO), ai("Hello.", LONG_AGO)])
+
+        assert sent["final_response"] is None
+
+    async def test_answers_from_earlier_runs_are_not_carried_over(self) -> None:
+        sent = await run_and_send(
+            lambda: [
+                human("Hi", LONG_AGO),
+                ai("Old answer.", LONG_AGO),
+                human("And now?", _now()),
+                ai("New answer.", _now()),
+            ]
+        )
+
+        assert sent["final_response"] == "New answer."
+
+    async def test_when_the_run_stops_on_a_tool_call_for_approval(self) -> None:
+        sent = await run_and_send(
+            lambda: [human("Text her", _now()), ai("Sending.", _now(), tool_call("send_sms"))],
+            interrupted=True,
+        )
+
+        assert sent["status"] == "interrupted"
+        assert sent["final_response"] is None
+
+    async def test_when_the_answer_has_no_timestamp(self) -> None:
+        sent = await run_and_send(lambda: [human("Hi", _now()), ai("Hello.", None)])
+
+        assert sent["final_response"] is None
+
+    async def test_when_the_answer_has_no_text(self) -> None:
+        sent = await run_and_send(lambda: [human("Hi", _now()), ai([{"type": "text", "text": ""}], _now())])
+
+        assert sent["final_response"] is None
+
+    async def test_when_the_run_fails(self) -> None:
+        def boom() -> list[dict[str, Any]]:
+            raise RuntimeError("graph failed")
+
+        sent = await run_and_send(boom)
+
+        assert sent["status"] == "error"
+        assert sent.get("final_response") is None

@@ -220,7 +220,7 @@ AEGRA_THREAD_TTL='{"strategy": "keep_latest", "default_ttl": 1440, "sweep_interv
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AEGRA_WEBHOOK_COMPACT_GRAPHS` | `deep_agent` | Comma-separated graph ids whose completion webhook sends a compact `values`: `surface`, `surface_metadata`, `reasoning`, `__interrupt__`, and every message reduced to its `id`, `type`, `additional_kwargs.created_at`, `usage_metadata` and `response_metadata` (`model_name`, `reasoning_effort`, `token_usage`). Other graphs send the full final state. Set it empty to send the full state for every graph |
+| `AEGRA_WEBHOOK_COMPACT_GRAPHS` | `deep_agent` | Comma-separated graph ids whose completion webhook sends a compact `values`: `surface`, `surface_metadata`, `reasoning`, `__interrupt__`, and every message reduced to its `id`, `type`, `additional_kwargs.created_at`, `usage_metadata` and `response_metadata` (`model_name`, `reasoning_effort`, `token_usage`). Other graphs send the full final state. Set it empty to send the full state for every graph. Every run webhook, compact or not, also carries `ended_at` (UTC, ISO 8601) and `final_response`: the text of the run's closing assistant replies (no tool calls, commentary or reasoning), or `null` when the run ended without one (an error, a cancel, an approval interrupt, or no reply stamped during this run) |
 
 ## Checkpoint durability
 

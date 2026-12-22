@@ -7,7 +7,7 @@ delivery (#700) keys on `behavior.webhook`, which nothing sets, so it stays dorm
 
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
@@ -118,7 +118,8 @@ async def test_finished_run_sends_one_fork_webhook_and_nothing_upstream() -> Non
         error_message=None,
         org_id="267",
         compact=True,
-        run_started_at=ANY,
+        # FINAL_VALUES has no timestamps, so it cannot be this run's answer.
+        final_response=None,
     )
     dispatcher.submit.assert_not_called()
 

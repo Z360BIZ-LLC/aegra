@@ -36,7 +36,7 @@ from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.webhook_delivery import finish_executing
-from aegra_api.services.webhook_service import send_run_webhook
+from aegra_api.services.webhook_service import run_answer, send_run_webhook
 from aegra_api.settings import settings
 from aegra_api.utils.run_utils import map_command_to_langgraph
 
@@ -103,7 +103,12 @@ async def execute_run(job: RunJob) -> None:
                 webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "interrupted", started_at)
-            await _send_run_webhook(job, "interrupted", final_output.data, run_started_at=run_started_at)
+            await _send_run_webhook(
+                job,
+                "interrupted",
+                final_output.data,
+                final_response=run_answer(_final_state(final_output), run_started_at),
+            )
         else:
             finalized = await finalize_run(
                 run_id,
@@ -118,7 +123,12 @@ async def execute_run(job: RunJob) -> None:
                 webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "success", started_at)
-            await _send_run_webhook(job, "success", final_output.data, run_started_at=run_started_at)
+            await _send_run_webhook(
+                job,
+                "success",
+                final_output.data,
+                final_response=run_answer(_final_state(final_output), run_started_at),
+            )
 
     except asyncio.CancelledError:
         if run_id in _lease_loss_cancellations:
@@ -284,7 +294,7 @@ async def _send_run_webhook(
     status: str,
     output: dict[str, Any],
     error_message: str | None = None,
-    run_started_at: datetime | None = None,
+    final_response: str | None = None,
 ) -> None:
     """Send a completion webhook when the caller supplied a webhook URL."""
     await send_run_webhook(
@@ -297,8 +307,8 @@ async def _send_run_webhook(
         # Same resolution the run-limits gate uses, so the callback names the
         # tenant the run was actually counted against.
         org_id=resolve_org_id(job.execution.config, job.run_metadata),
-        run_started_at=run_started_at,
         compact=job.identity.graph_id in settings.webhook.compact_graphs,
+        final_response=final_response,
     )
 
 
@@ -317,21 +327,30 @@ class _GraphResult:
         self.state: dict[str, Any] | None = None
 
 
-def _run_output_record(result: _GraphResult) -> dict[str, Any] | None:
-    """What a finished run keeps in ``runs.output``: its final message, or nothing.
+def _final_state(result: _GraphResult) -> dict[str, Any] | None:
+    """The run's final state: the first of these that holds messages.
 
-    The run's full state lives in the checkpoint and on the thread row; copying it
-    onto every run grew the table with the square of a thread's length. Read from
-    the final state, not the last ``values`` event, which on an interrupt can be a
-    bare ``__interrupt__`` notice; the materialized state covers clients that did
-    not stream ``values``.
+    The state read for the webhook, then the materialized state, then the last
+    ``values`` event. The last event can be a bare ``__interrupt__`` notice on an
+    interrupt, and the materialized state covers clients that did not stream
+    ``values``.
     """
     materialized = result.state_values if result.materialized else None
     for state in (result.state, materialized, result.data):
         messages = state.get("messages") if isinstance(state, dict) else None
         if isinstance(messages, list) and messages:
-            return {"messages": [messages[-1]]}
+            return state
     return None
+
+
+def _run_output_record(result: _GraphResult) -> dict[str, Any] | None:
+    """What a finished run keeps in ``runs.output``: its final message, or nothing.
+
+    The run's full state lives in the checkpoint and on the thread row; copying it
+    onto every run grew the table with the square of a thread's length.
+    """
+    state = _final_state(result)
+    return {"messages": [state["messages"][-1]]} if state is not None else None
 
 
 def _is_state(data: Any) -> bool:

@@ -127,37 +127,61 @@ def _compact_message(message: Any) -> dict[str, Any]:
     return compact
 
 
-def _final_response(values: Any, started_at: datetime) -> str | None:
-    """Only the terminal assistant message from this turn can be a final answer."""
-    messages = values.get("messages") if isinstance(values, dict) else None
-    if not isinstance(messages, list) or not messages:
-        return None
-    last = messages[-1]
-    if _get_message_field(last, "type") != "ai" or _get_message_field(last, "tool_calls"):
-        return None
-    created = (_get_additional_kwargs(last) or {}).get("created_at")
+def _is_answer(message: Any, started_at: datetime) -> bool:
+    """An assistant message without tool calls, stamped by the graph during this run."""
+    if _get_message_field(message, "type") != "ai" or _get_message_field(message, "tool_calls"):
+        return False
+    created = (_get_additional_kwargs(message) or {}).get("created_at")
     if not isinstance(created, str):
-        return None
+        return False
     try:
         timestamp = datetime.fromisoformat(created)
     except ValueError:
-        return None
-    if timestamp.tzinfo is None or timestamp < started_at:
-        return None
-    content = _get_message_field(last, "content")
+        return False
+    return timestamp.tzinfo is not None and timestamp >= started_at
+
+
+def _answer_text(message: Any) -> str:
+    """The message's text, joined like LangChain's ``message.text``.
+
+    Reasoning and other non-text blocks are skipped, and so is ``commentary``:
+    deep_agent's model writes progress updates to a ``commentary`` channel and
+    its reply to a ``final`` one, and ``langchain-openai`` keeps that as each
+    text block's ``phase``.
+    """
+    content = _get_message_field(message, "content")
     if isinstance(content, str):
-        return content or None
-    if isinstance(content, list):
-        return (
-            "".join(
-                block if isinstance(block, str) else block["text"]
-                for block in content
-                if isinstance(block, str)
-                or (isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
-            )
-            or None
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block if isinstance(block, str) else block["text"]
+        for block in content
+        if isinstance(block, str)
+        or (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and block.get("phase") != "commentary"
         )
-    return None
+    )
+
+
+def run_answer(values: Any, started_at: datetime) -> str | None:
+    """What the agent answered in the run that started at ``started_at``, or None.
+
+    The run must end on an answer: an assistant message without tool calls,
+    stamped (``additional_kwargs.created_at``) during this run. A run that ends
+    on a tool call (an approval interrupt) or whose last message came from an
+    earlier run has none. An agent can be sent back to the model after it has
+    answered (deep_agent's wakeup reminder), so every answer from this run is
+    kept, in order, rather than only the last.
+    """
+    messages = values.get("messages") if isinstance(values, dict) else None
+    if not isinstance(messages, list) or not messages or not _is_answer(messages[-1], started_at):
+        return None
+    answers = [text for message in messages if _is_answer(message, started_at) and (text := _answer_text(message))]
+    return "\n\n".join(answers) or None
 
 
 def compact_values(values: Any) -> dict[str, Any]:
@@ -238,7 +262,7 @@ class WebhookService:
         max_retries: int = 3,
         org_id: str | None = None,
         compact: bool = False,
-        run_started_at: datetime | None = None,
+        final_response: str | None = None,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -259,6 +283,8 @@ class WebhookService:
                 its org-scoped webhook routes.
             compact: Send only what the app reads (``compact_values``)
                 instead of the full final state.
+            final_response: What the agent answered (``run_answer()``);
+                None when the run ended without an answer.
 
         Returns:
             bool: True if webhook was delivered successfully, False otherwise
@@ -284,7 +310,6 @@ class WebhookService:
                     "error": "Output serialization failed",
                     "original_type": str(type(output)),
                 }
-        final_response = _final_response(serialized_output, run_started_at) if run_started_at else None
         if compact:
             serialized_output = compact_values(serialized_output)
 
@@ -436,7 +461,7 @@ async def send_run_webhook(
     error_message: str | None = None,
     org_id: str | None = None,
     compact: bool = False,
-    run_started_at: datetime | None = None,
+    final_response: str | None = None,
 ) -> None:
     """
     Convenience function to send run completion webhook.
@@ -454,7 +479,7 @@ async def send_run_webhook(
                 error_message=error_message,
                 org_id=org_id,
                 compact=compact,
-                run_started_at=run_started_at,
+                final_response=final_response,
             )
         )
         _inflight_webhook_tasks.add(task)
