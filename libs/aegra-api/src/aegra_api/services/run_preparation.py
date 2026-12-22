@@ -33,6 +33,7 @@ from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_admission import lock_thread
+from aegra_api.services.run_coalescing import coalesce_into_waiting_run, trigger_of
 from aegra_api.services.run_limits import limited_org_id
 from aegra_api.services.run_status import set_thread_status
 from aegra_api.settings import settings
@@ -320,6 +321,7 @@ async def _prepare_run(
     initial_status: str,
     event_streaming_v2: bool = False,
     validate_webhook: bool = True,
+    allow_coalesce: bool = False,
 ) -> tuple[str, Run, RunJob]:
     """Shared run-creation logic used by create, stream, and wait endpoints.
 
@@ -328,6 +330,8 @@ async def _prepare_run(
     ``(run_id, run_model, job)``. Cron fires pass ``validate_webhook=False``:
     their webhook passed at cron create/update and is re-checked before each call,
     so a later policy change skips the call instead of blocking the run.
+    ``allow_coalesce`` lets a background run fold into the thread's waiting run
+    (see ``run_coalescing``); the triple then describes that waiting run.
     """
     # Run webhooks go through webhook_service via behavior.webhook_url; upstream's URL policy
     # and delivery stay dormant, so validate_webhook is accepted but unused.
@@ -377,12 +381,6 @@ async def _prepare_run(
     effective_strategy = request.multitask_strategy or "enqueue"
     await lock_thread(session, thread_id)
 
-    # Mark thread as busy and update metadata
-    await update_thread_metadata(
-        session, thread_id, assistant.assistant_id, assistant.graph_id, user_id=user.identity, input_data=request.input
-    )
-    await set_thread_status(session, thread_id, "busy")
-
     # Build the RunJob before persisting so we can store execution_params
     now = datetime.now(UTC)
     job = RunJob(
@@ -424,6 +422,34 @@ async def _prepare_run(
         "thread_id": thread_id,
         "graph_id": assistant.graph_id,
     }
+
+    if allow_coalesce:
+        coalesced = await coalesce_into_waiting_run(
+            session,
+            thread_id=thread_id,
+            assistant_id=resolved_assistant_id,
+            execution_params=exec_params,
+        )
+        if coalesced is not None:
+            await session.commit()
+            emit_metric(
+                "RunsCoalesced",
+                1,
+                properties={
+                    "run_id": coalesced.run_id,
+                    "thread_id": thread_id,
+                    "graph_id": assistant.graph_id,
+                    "trigger": trigger_of(request.metadata),
+                },
+            )
+            # The waiting run is already queued; submitting it again would run it twice.
+            return coalesced.run_id, Run.model_validate(coalesced), RunJob.from_run_orm(coalesced)
+
+    # Mark thread as busy and update metadata
+    await update_thread_metadata(
+        session, thread_id, assistant.assistant_id, assistant.graph_id, user_id=user.identity, input_data=request.input
+    )
+    await set_thread_status(session, thread_id, "busy")
 
     run_orm = RunORM(
         run_id=run_id,

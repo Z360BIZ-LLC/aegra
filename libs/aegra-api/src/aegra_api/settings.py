@@ -575,6 +575,37 @@ class RunLimitSettings(EnvBase):
         return self
 
 
+class RunCoalesceSettings(EnvBase):
+    """Folding queued background runs on one thread into a single run.
+
+    A background run created while the same thread already has a run waiting
+    (pending, not yet started) appends its input messages to that waiting run
+    instead of queueing another one. Only runs whose metadata trigger is listed
+    here take part, on either side of the merge, so runs a person is waiting on
+    are left alone. Empty (the default) turns coalescing off.
+    """
+
+    # Comma-separated run-metadata trigger values that may be coalesced,
+    # e.g. "inbox_call,agent_dispatch". Read from the key named by
+    # ORG_RUN_TRIGGER_METADATA_KEY, the same key the org run limit uses.
+    RUN_COALESCE_TRIGGERS: str = ""
+    # Most runs folded into one waiting run; the next one queues as a new run.
+    RUN_COALESCE_MAX_RUNS: int = 50
+
+    @computed_field
+    @property
+    def triggers(self) -> frozenset[str]:
+        """Parse RUN_COALESCE_TRIGGERS into a set."""
+        return _parse_exempt_triggers(self.RUN_COALESCE_TRIGGERS)
+
+    @model_validator(mode="after")
+    def _validate(self) -> "RunCoalesceSettings":
+        """Reject a cap that would never let a run absorb another."""
+        if self.RUN_COALESCE_MAX_RUNS < 2:
+            raise ValueError(f"RUN_COALESCE_MAX_RUNS must be at least 2, got {self.RUN_COALESCE_MAX_RUNS}")
+        return self
+
+
 class ThreadTTLSettings(EnvBase):
     """Thread TTL sweeper configuration.
 
@@ -658,6 +689,7 @@ class Settings:
         self.worker = WorkerSettings()
         self.cron = CronSettings()
         self.run_limits = RunLimitSettings()
+        self.run_coalesce = RunCoalesceSettings()
         self.thread_ttl = ThreadTTLSettings()
         self.checkpointer = CheckpointerSettings()
         self.event_streaming = EventStreamingSettings()

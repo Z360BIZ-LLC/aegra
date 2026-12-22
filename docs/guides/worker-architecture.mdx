@@ -401,6 +401,35 @@ FIFO without letting one full organization consume every promotion batch.
 Both executors route their claim through `run_admission.try_start_run`, so the
 thread and organization policies hold in dev mode as well as production.
 
+## Coalescing queued background runs
+
+When many background events reach one busy thread, each would queue as its own
+run and replay the thread on its own. With `RUN_COALESCE_TRIGGERS` set, a run
+created through `POST /threads/{thread_id}/runs` whose `metadata.trigger` is
+listed folds into the thread's waiting run instead: its `input.messages` are
+appended to that run's input and the caller gets the waiting run back. The
+waiting run's `metadata.coalesced_runs` counts the runs it now stands for.
+
+A merge only happens when all of these hold, otherwise the new run queues as usual:
+
+- The waiting run is the thread's newest `pending` or `running` run, and it is
+  still `pending` and unclaimed. A run that started is never changed, and a run
+  of any other kind queued in between keeps events in order.
+- Both runs carry a listed trigger, queue with `enqueue`, add `input.messages`
+  and resume nothing (no `command` or `checkpoint`).
+- Both would run the same way: same assistant, graph, user identity, config,
+  context, webhook, stream and interrupt settings, other metadata and input keys.
+- The waiting run has absorbed fewer than `RUN_COALESCE_MAX_RUNS` runs.
+
+The check and the update run under the thread's advisory lock, which admission
+also takes before starting a run, and the update is conditional on the run still
+being `pending`. The stream, wait, cron and command endpoints never coalesce.
+
+| Variable | Default | Description |
+|:---------|:--------|:------------|
+| `RUN_COALESCE_TRIGGERS` | `` | Comma-separated `metadata.trigger` values that may coalesce; empty turns coalescing off |
+| `RUN_COALESCE_MAX_RUNS` | `50` | Most runs folded into one waiting run |
+
 ## Redis data layout
 
 | Key | Purpose | Written by | Read by |

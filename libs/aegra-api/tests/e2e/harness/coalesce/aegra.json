@@ -1,0 +1,5 @@
+{
+  "graphs": {
+    "inbox": "./inbox_graph.py:graph"
+  }
+}

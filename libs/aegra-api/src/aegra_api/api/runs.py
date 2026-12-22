@@ -129,7 +129,11 @@ async def create_run(
 
     await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=existing_thread is not None)
 
-    _run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
+    # Only this fire-and-forget endpoint coalesces: its caller needs nothing
+    # but the run id, which a merged event shares with the waiting run.
+    _run_id, run, _job = await _prepare_run(
+        session, thread_id, request, user, initial_status="pending", allow_coalesce=True
+    )
 
     return run
 
