@@ -28,6 +28,7 @@ from langgraph_sdk.auth.types import BaseUser
 from sqlalchemy import func, select
 
 from aegra_api.constants import ASSISTANT_NAMESPACE_UUID, SYSTEM_USER_ID
+from aegra_api.core.auth_middleware import auth_module_configured
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
 from aegra_api.core.orm import get_session
@@ -48,6 +49,8 @@ from aegra_api.services.graph_factory import (
 )
 from aegra_api.utils.run_utils import (
     AUTH_USER_CONFIG_KEYS,
+    SERVER_OWNED_CONFIG_KEYS,
+    USER_SHORTHAND_KEYS,
     checkpoint_coordinates,
     sanitize_client_config,
 )
@@ -763,6 +766,12 @@ def inject_user_context(user: User | BaseUser | None, base_config: dict[str, Any
     return config
 
 
+def _server_owned_config_keys() -> frozenset[str]:
+    if auth_module_configured():
+        return SERVER_OWNED_CONFIG_KEYS | USER_SHORTHAND_KEYS
+    return SERVER_OWNED_CONFIG_KEYS
+
+
 def create_thread_config(thread_id: str, user: User | BaseUser | None) -> dict[str, Any]:
     config = inject_user_context(user, {})
     config["configurable"]["thread_id"] = thread_id
@@ -785,12 +794,11 @@ def create_run_config(
     The run request's top-level `metadata` lands in `config["metadata"]` over the client's
     `config.metadata`, as LangGraph Server merges them; server-owned keys still win over both.
     """
-    # Z360 fork: `user_id`/`user_display_name` stay the client's even with an auth module.
-    # Our auth identity is the org; the app names the user here.
-    client_config = sanitize_client_config(additional_config)
+    server_owned = _server_owned_config_keys()
+    client_config = sanitize_client_config(additional_config, server_owned=server_owned)
     if run_metadata:
         # Same reserved-key filter as the client config, so run metadata cannot pose as the server.
-        run_meta = sanitize_client_config({"metadata": run_metadata}).get("metadata", {})
+        run_meta = sanitize_client_config({"metadata": run_metadata}, server_owned=server_owned).get("metadata", {})
         client_config["metadata"] = {**client_config.get("metadata", {}), **run_meta}
     cfg = inject_user_context(user, client_config)
     cfg["configurable"].update(checkpoint_coordinates(checkpoint))
