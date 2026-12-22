@@ -175,6 +175,17 @@ sharing one anonymous bucket, which would let a single caller starve the quota
 for every other tenant.
 </Note>
 
+## Run coalescing
+
+Folds a background run into the thread's waiting run (still `pending`) instead
+of queueing another one, so a burst of events on one busy thread becomes one
+follow-up run. See the [worker architecture guide](/guides/worker-architecture).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RUN_COALESCE_TRIGGERS` | `` | Comma-separated `metadata.trigger` values (key set by `ORG_RUN_TRIGGER_METADATA_KEY`) whose runs may coalesce. Empty turns coalescing off |
+| `RUN_COALESCE_MAX_RUNS` | `50` | Most runs folded into one waiting run; the next queues as a new run. At least `2` |
+
 ## Cron scheduler
 
 The background scheduler polls the database for due cron jobs and fires them as runs.

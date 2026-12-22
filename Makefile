@@ -1,4 +1,4 @@
-.PHONY: help install dev-install setup-hooks format lint type-check security test test-api test-cli test-cov clean run ci-check openapi e2e-dev e2e-prod e2e-auth e2e-both e2e-run-limits e2e-ttl-delta e2e-enqueue-local e2e-enqueue-worker e2e-enqueue-both
+.PHONY: help install dev-install setup-hooks format lint type-check security test test-api test-cli test-cov clean run ci-check openapi e2e-dev e2e-prod e2e-auth e2e-both e2e-run-limits e2e-ttl-delta e2e-enqueue-local e2e-enqueue-worker e2e-enqueue-both e2e-run-coalescing
 
 help:
 	@echo "Available commands:"
@@ -22,6 +22,7 @@ help:
 	@echo "  make e2e-run-limits - Run per-org run-limit E2E tests (add REDIS=1 for worker mode)"
 	@echo "  make e2e-ttl-delta - Run thread-TTL keep_latest / DeltaChannel guard E2E tests (COMPACT=1: with compaction)"
 	@echo "  make e2e-enqueue-both - Run enqueue FIFO E2E tests in local and worker modes"
+	@echo "  make e2e-run-coalescing - Run queued-run coalescing E2E tests (add REDIS=1 for worker mode)"
 	@echo "  make clean         - Clean cache files"
 	@echo "  make run           - Run the server"
 
@@ -148,6 +149,10 @@ ENQUEUE_LOCAL_PORT := 2031
 ENQUEUE_WORKER_PORT := 2032
 ENQUEUE_REMOTE_WORKER_PORT := 2033
 
+COALESCE_HARNESS := libs/aegra-api/tests/e2e/harness/coalesce
+COALESCE_PORT := 2034
+COALESCE_MAX_RUNS := 3
+
 e2e-run-limits:
 	@docker compose up -d postgres $(if $(REDIS),redis,)
 	@echo "Waiting for Postgres..."; \
@@ -184,6 +189,38 @@ e2e-run-limits:
 	kill $$(cat /tmp/aegra-run-limits.pid) 2>/dev/null || true; \
 	rm -f /tmp/aegra-run-limits.pid; \
 	exit $$rc
+
+e2e-run-coalescing:
+	@docker compose up -d postgres $(if $(REDIS),redis,)
+	@echo "Waiting for Postgres..."; \
+	for i in $$(seq 1 30); do \
+		docker compose exec -T postgres pg_isready -U user -d aegra > /dev/null 2>&1 && break; \
+		sleep 2; \
+	done
+	@set -e; \
+	export DATABASE_URL=postgresql://user:password@localhost:5434/aegra; \
+	export AEGRA_CONFIG=$(PWD)/$(COALESCE_HARNESS)/aegra.json; \
+	export SERVER_URL=http://127.0.0.1:$(COALESCE_PORT); \
+	export AUTH_TYPE=noop BACKFILL_THREAD_STATE_ON_STARTUP=false; \
+	export RUN_COALESCE_TRIGGERS=inbox_call,agent_dispatch RUN_COALESCE_MAX_RUNS=$(COALESCE_MAX_RUNS); \
+	export COALESCE_GRAPH_SECONDS=3; \
+	if [ -n "$(REDIS)" ]; then \
+		export REDIS_BROKER_ENABLED=true WORKER_COUNT=2 N_JOBS_PER_WORKER=10; \
+		export REDIS_URL=redis://localhost:$$(docker compose port redis 6379 | cut -d: -f2)/5; \
+	else \
+		export REDIS_BROKER_ENABLED=false; \
+	fi; \
+	cleanup() { kill $$server_pid 2>/dev/null || true; }; \
+	trap cleanup EXIT INT TERM; \
+	uv run --package aegra-api uvicorn aegra_api.main:app \
+		--host 127.0.0.1 --port $(COALESCE_PORT) > /tmp/aegra-run-coalescing.log 2>&1 & server_pid=$$!; \
+	for i in $$(seq 1 45); do \
+		curl -sf http://127.0.0.1:$(COALESCE_PORT)/health > /dev/null 2>&1 && break; \
+		sleep 2; \
+	done; \
+	curl -sf http://127.0.0.1:$(COALESCE_PORT)/health > /dev/null; \
+	AEGRA_E2E_COALESCE=1 AEGRA_E2E_COALESCE_MAX_RUNS=$(COALESCE_MAX_RUNS) \
+		uv run --package aegra-api pytest libs/aegra-api/tests/e2e/test_runs/test_run_coalescing.py -v --tb=short
 
 e2e-ttl-delta:
 	@docker compose up -d postgres
