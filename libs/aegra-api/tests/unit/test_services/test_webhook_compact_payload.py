@@ -14,6 +14,7 @@ compare those fields, so dropping one the app depends on fails here.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -117,7 +118,9 @@ def deep_agent_state(turns: int = 3, content_size: int = 2_000) -> dict[str, Any
     }
 
 
-async def send(output: dict[str, Any] | None, *, compact: bool, status: str = "success") -> dict[str, Any]:
+async def send(
+    output: dict[str, Any] | None, *, compact: bool, status: str = "success", final_response: str | None = None
+) -> dict[str, Any]:
     """Send one webhook through the real service and return the JSON it posted."""
     service = WebhookService()
     response = MagicMock(status_code=200)
@@ -131,6 +134,7 @@ async def send(output: dict[str, Any] | None, *, compact: bool, status: str = "s
             status=status,
             output=output,
             compact=compact,
+            final_response=final_response,
         )
     return service.client.post.await_args.kwargs["json"]
 
@@ -309,3 +313,22 @@ class TestWhichRunsAreCompacted:
         await _send_run_webhook(_job("deep_agent"), "success", {})
 
         assert sent.await_args.kwargs["compact"] is False
+
+
+class TestTheRunsAnswerAndEndTime:
+    """The app stores each run's answer and end time so agents can look up earlier runs."""
+
+    async def test_the_answer_is_sent_beside_the_compact_values(self) -> None:
+        sent_at = datetime.now(UTC)
+
+        compact = await send(deep_agent_state(), compact=True, final_response="Booked for 10:00.")
+
+        assert compact["final_response"] == "Booked for 10:00."
+        assert datetime.fromisoformat(compact["ended_at"]) >= sent_at
+        assert "content" not in json.dumps(compact["values"])
+
+    async def test_a_run_without_an_answer_sends_null(self) -> None:
+        compact = await send({}, compact=True, status="error")
+
+        assert compact["final_response"] is None
+        assert compact["ended_at"] is not None

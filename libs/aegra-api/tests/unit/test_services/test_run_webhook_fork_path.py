@@ -118,6 +118,8 @@ async def test_finished_run_sends_one_fork_webhook_and_nothing_upstream() -> Non
         error_message=None,
         org_id="267",
         compact=True,
+        # FINAL_VALUES has no timestamps, so it cannot be this run's answer.
+        final_response=None,
     )
     dispatcher.submit.assert_not_called()
 
