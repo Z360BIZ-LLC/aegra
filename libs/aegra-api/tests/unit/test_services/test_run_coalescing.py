@@ -6,7 +6,8 @@ import pytest
 
 from aegra_api.models import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
-from aegra_api.services.run_coalescing import is_coalescable, merge_key, merged_execution_params
+from aegra_api.observability.span_enrichment import merge_run_metadata
+from aegra_api.services.run_coalescing import is_coalescable, merge_key, merged_execution_params, run_triggers
 from aegra_api.settings import settings
 
 BACKGROUND = "inbox_call"
@@ -81,6 +82,10 @@ class TestMergeKey:
         new = _params("second", "third", trigger="agent_dispatch", correlation_id="req-2")
         assert merge_key(waiting) == merge_key(new)
 
+    def test_a_run_that_already_merged_another_trigger_still_matches(self) -> None:
+        waiting = merged_execution_params(_params("first"), _params("second", trigger="agent_dispatch"))
+        assert merge_key(waiting) == merge_key(_params("third"))
+
     def test_auth_claims_beyond_the_identity_do_not_block_a_merge(self) -> None:
         new = _params("second", user=User(identity="7-z360", permissions=["runs:create"]))
         assert merge_key(_params("first")) == merge_key(new)
@@ -116,3 +121,18 @@ class TestMergedExecutionParams:
     def test_the_waiting_run_keeps_its_own_trigger(self) -> None:
         merged = merged_execution_params(_params("e1"), _params("e2", trigger="agent_dispatch"))
         assert merged["run_metadata"]["trigger"] == BACKGROUND
+
+    def test_every_merged_trigger_is_recorded_once_in_order(self) -> None:
+        merged = merged_execution_params(_params("e1"), _params("e2", trigger="agent_dispatch"))
+        merged = merged_execution_params(merged, _params("e3"))
+        merged = merged_execution_params(merged, _params("e4", trigger="agent_dispatch"))
+        assert run_triggers(merged["run_metadata"]) == [BACKGROUND, "agent_dispatch"]
+
+    def test_tracing_keeps_the_merged_triggers(self) -> None:
+        merged = merged_execution_params(_params("e1"), _params("e2", trigger="agent_dispatch"))
+        traced = merge_run_metadata(merged["run_metadata"], {"run_id": "r"})
+        assert run_triggers(traced) == [BACKGROUND, "agent_dispatch"]
+
+    def test_a_run_that_never_merged_has_only_its_own_trigger(self) -> None:
+        assert run_triggers(_params("e1")["run_metadata"]) == [BACKGROUND]
+        assert run_triggers(_params("e1", trigger=None)["run_metadata"]) == []

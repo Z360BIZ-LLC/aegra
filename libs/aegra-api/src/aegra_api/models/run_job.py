@@ -90,6 +90,9 @@ class RunJob(BaseModel):
     # ``from_run_orm``. OTEL boundary in ``merge_run_metadata`` filters at emit. Do not narrow.
     run_metadata: dict[str, Any] = Field(default_factory=dict)
 
+    # Snapshot of persisted thread visibility, independent of caller-supplied run metadata.
+    thread_metadata: dict[str, Any] | None = None
+
     def to_execution_params(self) -> dict[str, Any]:
         """Serialize for the ``execution_params`` JSONB column.
 
@@ -103,6 +106,7 @@ class RunJob(BaseModel):
             "execution": self.execution.model_dump(),
             "behavior": self.behavior.model_dump(),
             "run_metadata": self.run_metadata,
+            "thread_metadata": self.thread_metadata,
         }
 
     @classmethod
@@ -147,5 +151,6 @@ class RunJob(BaseModel):
             user=User.model_validate(params["user"]),
             execution=RunExecution.model_validate(params["execution"]),
             behavior=RunBehavior.model_validate(behavior),
+            thread_metadata=params.get("thread_metadata"),
             run_metadata=params.get("run_metadata") or {},
         )

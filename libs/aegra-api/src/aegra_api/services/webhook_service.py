@@ -167,6 +167,54 @@ def _answer_text(message: Any) -> str:
     )
 
 
+def _is_plain(value: Any) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _event_details(metadata: Any) -> dict[str, Any]:
+    """The event's plain values and flat records (like a stage's ``{id, name}``).
+
+    Lists and anything nested deeper are left out; they stay in the thread.
+    Keeping every plain value means a new app event needs no change here.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    return {
+        key: value
+        for key, value in metadata.items()
+        if _is_plain(value) or (isinstance(value, dict) and all(_is_plain(item) for item in value.values()))
+    }
+
+
+def run_input_messages(data: Any) -> list[dict[str, Any]]:
+    """What started the run: the human text and app events in its input, never graph history.
+
+    Each human message becomes ``{"type": "human", "content": text}`` (images,
+    attachments and other non-text blocks left out) and each ``event_triggered``
+    notice ``{"type": "tool", "content": {"event": name, "metadata": details}}``.
+    The app's own tool-call message that carries a notice is left out.
+    """
+    messages = data.get("messages") if isinstance(data, dict) else None
+    result: list[dict[str, Any]] = []
+    if not isinstance(messages, list):
+        return result
+    for message in messages:
+        kind = _get_message_field(message, "type") or _get_message_field(message, "role")
+        if kind in ("human", "user"):
+            if text := _answer_text(message):
+                result.append({"type": "human", "content": text})
+        elif kind == "tool" and _get_message_field(message, "name") == "event_triggered":
+            try:
+                event = json.loads(_answer_text(message))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                continue
+            details = _event_details(event.get("metadata"))
+            result.append({"type": "tool", "content": {"event": event["event"], "metadata": details}})
+    return result
+
+
 def run_answer(values: Any, started_at: datetime) -> str | None:
     """What the agent answered in the run that started at ``started_at``, or None.
 
@@ -263,6 +311,9 @@ class WebhookService:
         org_id: str | None = None,
         compact: bool = False,
         final_response: str | None = None,
+        triggers: list[str] | None = None,
+        input_messages: list[dict[str, Any]] | None = None,
+        thread_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -285,6 +336,11 @@ class WebhookService:
                 instead of the full final state.
             final_response: What the agent answered (``run_answer()``);
                 None when the run ended without an answer.
+            triggers: What started the run (``run_triggers()``): its own
+                trigger, plus those of any runs merged into it.
+            thread_metadata: Visibility fields from the stored thread.
+            input_messages: The human text and app events that started the
+                run (``run_input_messages()``); empty on a resume.
 
         Returns:
             bool: True if webhook was delivered successfully, False otherwise
@@ -321,7 +377,15 @@ class WebhookService:
             "values": serialized_output,
             "ended_at": ended_at,
             "final_response": final_response,
+            "triggers": triggers or [],
+            "input_messages": input_messages or [],
         }
+
+        if thread_metadata is not None:
+            payload["thread_metadata"] = thread_metadata
+            if thread_metadata.get("isIncognito") or thread_metadata.get("visibility_mode") == "incognito":
+                payload["input_messages"] = []
+                payload["final_response"] = None
 
         # Add error message if failed
         if error_message is not None:
@@ -462,6 +526,9 @@ async def send_run_webhook(
     org_id: str | None = None,
     compact: bool = False,
     final_response: str | None = None,
+    triggers: list[str] | None = None,
+    input_messages: list[dict[str, Any]] | None = None,
+    thread_metadata: dict[str, Any] | None = None,
 ) -> None:
     """
     Convenience function to send run completion webhook.
@@ -480,6 +547,9 @@ async def send_run_webhook(
                 org_id=org_id,
                 compact=compact,
                 final_response=final_response,
+                triggers=triggers,
+                input_messages=input_messages,
+                thread_metadata=thread_metadata,
             )
         )
         _inflight_webhook_tasks.add(task)
