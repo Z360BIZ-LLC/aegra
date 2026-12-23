@@ -6,6 +6,7 @@ import pytest
 
 from aegra_api.models import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
+from aegra_api.observability.span_enrichment import merge_run_metadata
 from aegra_api.services.run_coalescing import is_coalescable, merge_key, merged_execution_params, run_triggers
 from aegra_api.settings import settings
 
@@ -126,6 +127,11 @@ class TestMergedExecutionParams:
         merged = merged_execution_params(merged, _params("e3"))
         merged = merged_execution_params(merged, _params("e4", trigger="agent_dispatch"))
         assert run_triggers(merged["run_metadata"]) == [BACKGROUND, "agent_dispatch"]
+
+    def test_tracing_keeps_the_merged_triggers(self) -> None:
+        merged = merged_execution_params(_params("e1"), _params("e2", trigger="agent_dispatch"))
+        traced = merge_run_metadata(merged["run_metadata"], {"run_id": "r"})
+        assert run_triggers(traced) == [BACKGROUND, "agent_dispatch"]
 
     def test_a_run_that_never_merged_has_only_its_own_trigger(self) -> None:
         assert run_triggers(_params("e1")["run_metadata"]) == [BACKGROUND]

@@ -27,8 +27,9 @@ logger = structlog.getLogger(__name__)
 
 # Run-metadata key counting how many runs the waiting run has absorbed, itself included.
 COALESCED_RUNS_KEY = "coalesced_runs"
-# Run-metadata key listing the triggers of the runs the waiting run stands for,
-# its own first, each once. The run's own ``trigger`` names only the first.
+# Run-metadata key naming the triggers of the runs the waiting run stands for,
+# its own first, each once, comma-separated. The run's own ``trigger`` names only
+# the first. A string, not a list, so tracing keeps it as a span attribute.
 COALESCED_TRIGGERS_KEY = "coalesced_triggers"
 
 _INPUT_MESSAGES_KEY = "messages"
@@ -42,10 +43,9 @@ def trigger_of(run_metadata: Mapping[str, Any] | None) -> str | None:
 
 def run_triggers(run_metadata: Mapping[str, Any] | None) -> list[str]:
     """Every trigger behind the run, in order, each once: more than one when runs merged."""
-    triggers = (run_metadata or {}).get(COALESCED_TRIGGERS_KEY)
-    if not isinstance(triggers, list):
-        triggers = [trigger_of(run_metadata)]
-    return list(dict.fromkeys(trigger for trigger in triggers if isinstance(trigger, str) and trigger))
+    merged = (run_metadata or {}).get(COALESCED_TRIGGERS_KEY)
+    triggers = merged.split(",") if isinstance(merged, str) else [trigger_of(run_metadata)]
+    return list(dict.fromkeys(trigger.strip() for trigger in triggers if trigger and trigger.strip()))
 
 
 def is_coalescable(execution_params: Mapping[str, Any]) -> bool:
@@ -109,7 +109,7 @@ def merged_execution_params(waiting: Mapping[str, Any], new: Mapping[str, Any]) 
     run_metadata = dict(waiting.get("run_metadata") or {})
     run_metadata[COALESCED_RUNS_KEY] = coalesced_count(waiting) + 1
     triggers = [*run_triggers(waiting.get("run_metadata")), trigger_of(new.get("run_metadata"))]
-    run_metadata[COALESCED_TRIGGERS_KEY] = list(dict.fromkeys(trigger for trigger in triggers if trigger))
+    run_metadata[COALESCED_TRIGGERS_KEY] = ",".join(dict.fromkeys(trigger for trigger in triggers if trigger))
     return {**waiting, "execution": execution, "run_metadata": run_metadata}
 
 
