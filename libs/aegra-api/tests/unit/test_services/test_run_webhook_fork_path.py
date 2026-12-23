@@ -51,7 +51,7 @@ async def _prepare(webhook: str | None = WEBHOOK) -> tuple[RunJob, RunORM]:
         patch("aegra_api.services.run_preparation.get_langgraph_service") as lg_service,
         patch("aegra_api.services.run_preparation.resolve_assistant_id", return_value="deep_agent"),
         patch("aegra_api.services.run_preparation.lock_thread", new_callable=AsyncMock),
-        patch("aegra_api.services.run_preparation.update_thread_metadata", new_callable=AsyncMock),
+        patch("aegra_api.services.run_preparation.update_thread_metadata", return_value={"user_id": None}),
         patch("aegra_api.services.run_preparation.set_thread_status", new_callable=AsyncMock),
         patch("aegra_api.services.run_preparation.executor.submit", new_callable=AsyncMock),
     ):
@@ -122,6 +122,7 @@ async def test_finished_run_sends_one_fork_webhook_and_nothing_upstream() -> Non
         # FINAL_VALUES has no timestamps, so it cannot be this run's answer.
         final_response=None,
         triggers=["user_message"],
+        thread_metadata={"user_id": None},
         input_messages=[{"type": "human", "content": "hi"}],
     )
     dispatcher.submit.assert_not_called()

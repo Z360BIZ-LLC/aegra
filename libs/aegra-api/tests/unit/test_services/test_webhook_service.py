@@ -13,7 +13,7 @@ class TestPayloadStatus:
     """The webhook status must speak the same vocabulary as the runs API."""
 
     @staticmethod
-    async def _captured_payload(status: str) -> dict:
+    async def _captured_payload(status: str, **kwargs: Any) -> dict:
         service = WebhookService()
         response = MagicMock()
         response.status_code = 200
@@ -26,6 +26,7 @@ class TestPayloadStatus:
             thread_id="thread-1",
             status=status,
             output={"messages": []},
+            **kwargs,
         )
         return service.client.post.await_args.kwargs["json"]
 
@@ -34,6 +35,18 @@ class TestPayloadStatus:
         payload = await self._captured_payload(status)
 
         assert payload["status"] == status
+
+    async def test_incognito_omits_history_content(self) -> None:
+        payload = await self._captured_payload(
+            "success",
+            thread_metadata={"isIncognito": True},
+            input_messages=[{"type": "human", "content": "secret"}],
+            final_response="private",
+        )
+
+        assert payload["thread_metadata"] == {"isIncognito": True}
+        assert payload["input_messages"] == []
+        assert payload["final_response"] is None
 
     async def test_error_message_is_included(self) -> None:
         service = WebhookService()

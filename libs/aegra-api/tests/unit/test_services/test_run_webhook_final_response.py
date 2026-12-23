@@ -226,6 +226,15 @@ def a_reply() -> list[dict[str, Any]]:
 
 
 class TestWhatStartedTheRunIsSent:
+    async def test_worker_uses_persisted_thread_visibility_instead_of_run_metadata(self) -> None:
+        metadata = {"user_id": 42, "visibility_mode": "private"}
+        job = _job().model_copy(update={"thread_metadata": metadata, "run_metadata": {"user_id": None}})
+        worker_job = RunJob.from_execution_params(job.to_execution_params(), run_id="r", thread_id="t")
+
+        sent = await run_and_send(a_reply, job=worker_job)
+
+        assert sent["thread_metadata"] == metadata
+
     async def test_a_users_message_without_its_attachments(self) -> None:
         message = {"id": "m-1", "type": "human", "content": "Book her in", "additional_kwargs": {"attachments": ["a"]}}
         job = _job({"messages": [message], "approval_policy": "ask"}, trigger="user_message")

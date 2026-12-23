@@ -225,9 +225,13 @@ class TestUpdateThreadMetadata:
         assert exc_info.value.status_code == 404
 
     async def test_own_thread_update_is_scoped_to_the_caller(self) -> None:
-        session = _session_returning(SimpleNamespace(user_id="owner"))
+        metadata = {"user_id": None, "visibility_mode": "organization", "isIncognito": False}
+        session = _session_returning(
+            SimpleNamespace(user_id="owner", metadata_json={**metadata, "thread_name": "secret"})
+        )
 
-        await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+        visibility = await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+        assert visibility == metadata
 
         stmt = session.execute.await_args.args[0]
         where = str(stmt.whereclause.compile(dialect=postgresql.dialect()))

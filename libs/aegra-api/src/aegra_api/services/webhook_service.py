@@ -313,6 +313,7 @@ class WebhookService:
         final_response: str | None = None,
         triggers: list[str] | None = None,
         input_messages: list[dict[str, Any]] | None = None,
+        thread_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -337,6 +338,7 @@ class WebhookService:
                 None when the run ended without an answer.
             triggers: What started the run (``run_triggers()``): its own
                 trigger, plus those of any runs merged into it.
+            thread_metadata: Visibility fields from the stored thread.
             input_messages: The human text and app events that started the
                 run (``run_input_messages()``); empty on a resume.
 
@@ -378,6 +380,12 @@ class WebhookService:
             "triggers": triggers or [],
             "input_messages": input_messages or [],
         }
+
+        if thread_metadata is not None:
+            payload["thread_metadata"] = thread_metadata
+            if thread_metadata.get("isIncognito") or thread_metadata.get("visibility_mode") == "incognito":
+                payload["input_messages"] = []
+                payload["final_response"] = None
 
         # Add error message if failed
         if error_message is not None:
@@ -520,6 +528,7 @@ async def send_run_webhook(
     final_response: str | None = None,
     triggers: list[str] | None = None,
     input_messages: list[dict[str, Any]] | None = None,
+    thread_metadata: dict[str, Any] | None = None,
 ) -> None:
     """
     Convenience function to send run completion webhook.
@@ -540,6 +549,7 @@ async def send_run_webhook(
                 final_response=final_response,
                 triggers=triggers,
                 input_messages=input_messages,
+                thread_metadata=thread_metadata,
             )
         )
         _inflight_webhook_tasks.add(task)

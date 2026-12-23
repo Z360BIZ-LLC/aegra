@@ -151,8 +151,8 @@ async def update_thread_metadata(
     *,
     user_id: str,
     input_data: dict[str, Any] | None = None,
-) -> None:
-    """Update thread metadata with assistant and graph information.
+) -> dict[str, Any] | None:
+    """Update thread metadata and return the persisted visibility fields for the webhook.
 
     If thread doesn't exist, auto-creates it.
     When *input_data* is provided and the thread has no name yet, the first
@@ -184,7 +184,7 @@ async def update_thread_metadata(
             user_id=user_id,
         )
         session.add(thread_orm)
-        return
+        return None
 
     patches: list[ColumnElement[Any]] = [
         jsonb_patch({"assistant_id": str(assistant_id), "graph_id": graph_id}, "metadata_patch")
@@ -217,6 +217,9 @@ async def update_thread_metadata(
     # The thread was deleted (and maybe recreated by another user) since the read above.
     if result.rowcount == 0:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
+
+    metadata = thread.metadata_json or {}
+    return {key: metadata[key] for key in ("user_id", "visibility_mode", "isIncognito") if key in metadata}
 
 
 def _resolve_checkpoint(request: RunCreate) -> dict[str, Any] | None:
@@ -446,9 +449,11 @@ async def _prepare_run(
             return coalesced.run_id, Run.model_validate(coalesced), RunJob.from_run_orm(coalesced)
 
     # Mark thread as busy and update metadata
-    await update_thread_metadata(
+    thread_metadata = await update_thread_metadata(
         session, thread_id, assistant.assistant_id, assistant.graph_id, user_id=user.identity, input_data=request.input
     )
+    job = job.model_copy(update={"thread_metadata": thread_metadata})
+    exec_params["thread_metadata"] = thread_metadata
     await set_thread_status(session, thread_id, "busy")
 
     run_orm = RunORM(

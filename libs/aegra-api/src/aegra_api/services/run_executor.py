@@ -310,6 +310,7 @@ async def _send_run_webhook(
         org_id=resolve_org_id(job.execution.config, job.run_metadata),
         compact=job.identity.graph_id in settings.webhook.compact_graphs,
         final_response=final_response,
+        thread_metadata=job.thread_metadata,
         triggers=run_triggers(job.run_metadata),
         input_messages=run_input_messages(job.execution.input_data) if job.execution.command is None else [],
     )
