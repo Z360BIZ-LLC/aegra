@@ -1,17 +1,20 @@
-"""The answer a finished run sends in its completion webhook's ``final_response``.
+"""What a finished run sends about itself in its completion webhook.
 
-The Z360 app stores it per run so agents can look up what earlier runs answered.
-These tests drive ``execute_run`` with a graph's final state and check the text
-handed to the webhook sender: the agent's closing reply from this run, without
-commentary, reasoning, tool calls or earlier turns.
+The Z360 app stores it per run so agents can look up earlier runs: what started
+each one (``triggers``, ``input_messages``) and what it answered
+(``final_response``). These tests drive ``execute_run`` and check what is handed
+to the webhook sender. The answer is the agent's closing reply from this run,
+without commentary, reasoning, tool calls or earlier turns.
 """
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
+from aegra_api.services.run_coalescing import merged_execution_params
 from aegra_api.services.run_executor import _GraphResult, execute_run
 
 LONG_AGO = "2026-01-01T00:00:00+00:00"
@@ -39,12 +42,23 @@ def tool_call(name: str) -> list[dict[str, Any]]:
     return [{"id": "call-1", "name": name, "args": {}, "type": "tool_call"}]
 
 
-def _job() -> RunJob:
+def _job(
+    input_data: dict[str, Any] | None = None,
+    *,
+    trigger: str | None = None,
+    command: dict[str, Any] | None = None,
+) -> RunJob:
     return RunJob(
         identity=RunIdentity(run_id="run-1", thread_id="thread-1", graph_id="deep_agent"),
         user=User(identity="org:267"),
-        execution=RunExecution(input_data={}, config={"configurable": {"org_id": "267"}}, context={}),
+        execution=RunExecution(
+            input_data=input_data if input_data is not None else {},
+            command=command,
+            config={"configurable": {"org_id": "267"}},
+            context={},
+        ),
         behavior=RunBehavior(webhook_url="https://staging.z360.biz/webhooks/ai/deep-agent/267/1/sig"),
+        run_metadata={"trigger": trigger} if trigger else {},
     )
 
 
@@ -53,6 +67,7 @@ async def run_and_send(
     *,
     streamed: bool = True,
     interrupted: bool = False,
+    job: RunJob | None = None,
 ) -> dict[str, Any]:
     """Run ``execute_run`` to completion and return the kwargs the webhook sender got.
 
@@ -82,7 +97,7 @@ async def run_and_send(
     ):
         streaming.cleanup_run = AsyncMock()
         streaming.signal_run_error = AsyncMock()
-        await execute_run(_job())
+        await execute_run(job or _job())
     send.assert_awaited_once()
     return send.await_args.kwargs
 
@@ -185,3 +200,153 @@ class TestNoAnswerIsSent:
 
         assert sent["status"] == "error"
         assert sent.get("final_response") is None
+
+
+def app_event(name: str, metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """An app event as the Z360 app puts it in a run's input (``LangGraphSDK::eventToolMessages``)."""
+    return [
+        {
+            "id": "m-1",
+            "type": "ai",
+            "content": "",
+            "tool_calls": [{"id": "call-9", "name": "event_triggered", "args": {}}],
+        },
+        {
+            "id": "m-2",
+            "type": "tool",
+            "name": "event_triggered",
+            "tool_call_id": "call-9",
+            "content": json.dumps({"success": True, "event": name, "metadata": metadata}),
+        },
+    ]
+
+
+def a_reply() -> list[dict[str, Any]]:
+    return [ai("Done.", _now())]
+
+
+class TestWhatStartedTheRunIsSent:
+    async def test_a_users_message_without_its_attachments(self) -> None:
+        message = {"id": "m-1", "type": "human", "content": "Book her in", "additional_kwargs": {"attachments": ["a"]}}
+        job = _job({"messages": [message], "approval_policy": "ask"}, trigger="user_message")
+
+        sent = await run_and_send(a_reply, job=job)
+
+        assert sent["triggers"] == ["user_message"]
+        assert sent["input_messages"] == [{"type": "human", "content": "Book her in"}]
+
+    async def test_only_the_text_of_a_message_with_images(self) -> None:
+        content = [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "Read this card"},
+        ]
+        job = _job({"messages": [{"role": "user", "content": content}]}, trigger="user_message")
+
+        sent = await run_and_send(a_reply, job=job)
+
+        assert sent["input_messages"] == [{"type": "human", "content": "Read this card"}]
+
+    async def test_an_app_event_with_its_plain_details_and_flat_records(self) -> None:
+        metadata = {
+            "work_item_id": 3,
+            "urgent": True,
+            "stage": {"id": 2, "name": "Won"},
+            "previous_stage": {"id": 1, "name": None},
+            "tags": ["vip"],
+            "form": {"answers": {"q1": "yes"}},
+        }
+        job = _job(
+            {"messages": app_event("Work Item stage changed manually", metadata)}, trigger="work_item_stage_changed"
+        )
+
+        sent = await run_and_send(a_reply, job=job)
+
+        assert sent["input_messages"] == [
+            {
+                "type": "tool",
+                "content": {
+                    "event": "Work Item stage changed manually",
+                    "metadata": {
+                        "work_item_id": 3,
+                        "urgent": True,
+                        "stage": {"id": 2, "name": "Won"},
+                        "previous_stage": {"id": 1, "name": None},
+                    },
+                },
+            }
+        ]
+
+    async def test_an_automation_sends_its_event_then_its_instructions(self) -> None:
+        messages = [
+            *app_event("New email", {"subject": "Refill"}),
+            {"type": "human", "content": "Answer refill emails"},
+        ]
+        job = _job({"messages": messages}, trigger="automation_event")
+
+        sent = await run_and_send(a_reply, job=job)
+
+        assert sent["input_messages"] == [
+            {"type": "tool", "content": {"event": "New email", "metadata": {"subject": "Refill"}}},
+            {"type": "human", "content": "Answer refill emails"},
+        ]
+
+    async def test_a_notice_that_is_not_an_event_is_left_out(self) -> None:
+        broken = {"type": "tool", "name": "event_triggered", "tool_call_id": "c", "content": "not json"}
+        nameless = {
+            "type": "tool",
+            "name": "event_triggered",
+            "tool_call_id": "c",
+            "content": json.dumps({"metadata": {}}),
+        }
+        other_tool = {"type": "tool", "name": "read_file", "tool_call_id": "c", "content": json.dumps({"event": "x"})}
+        job = _job({"messages": [broken, nameless, other_tool]}, trigger="inbox_message")
+
+        sent = await run_and_send(a_reply, job=job)
+
+        assert sent["input_messages"] == []
+
+    async def test_runs_merged_into_one_name_every_trigger_and_event(self) -> None:
+        """Run coalescing folds queued background runs into the waiting one, whatever their trigger."""
+        wakeup = _job({"messages": app_event("Wakeup Triggered", {"wakeup_id": 77})}, trigger="wakeup")
+        dispatch = _job(
+            {"messages": app_event("Agent Request Received", {"prompt": "Review"})}, trigger="agent_dispatch"
+        )
+        another_wakeup = _job({"messages": app_event("Wakeup Triggered", {"wakeup_id": 78})}, trigger="wakeup")
+        merged = wakeup.to_execution_params()
+        for job in (dispatch, another_wakeup):
+            merged = merged_execution_params(merged, job.to_execution_params())
+
+        sent = await run_and_send(
+            a_reply, job=RunJob.from_execution_params(merged, run_id="run-1", thread_id="thread-1")
+        )
+
+        assert sent["triggers"] == ["wakeup", "agent_dispatch"]
+        assert [m["content"]["metadata"] for m in sent["input_messages"]] == [
+            {"wakeup_id": 77},
+            {"prompt": "Review"},
+            {"wakeup_id": 78},
+        ]
+
+    async def test_a_resume_sends_its_trigger_and_no_input(self) -> None:
+        job = _job(None, trigger="user_resume", command={"resume": {"decisions": [{"type": "approve"}]}})
+
+        sent = await run_and_send(a_reply, job=job)
+
+        assert sent["triggers"] == ["user_resume"]
+        assert sent["input_messages"] == []
+
+    async def test_a_run_without_a_trigger(self) -> None:
+        sent = await run_and_send(a_reply, job=_job({"messages": [{"type": "human", "content": "hi"}]}))
+
+        assert sent["triggers"] == []
+
+    async def test_a_failed_run_still_says_what_started_it(self) -> None:
+        def boom() -> list[dict[str, Any]]:
+            raise RuntimeError("graph failed")
+
+        job = _job({"messages": [{"type": "human", "content": "hi"}]}, trigger="user_message")
+        sent = await run_and_send(boom, job=job)
+
+        assert sent["status"] == "error"
+        assert sent["triggers"] == ["user_message"]
+        assert sent["input_messages"] == [{"type": "human", "content": "hi"}]

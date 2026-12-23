@@ -6,7 +6,7 @@ description: "Get a POST with the result when a run or a cron-fired run finishes
 Set `webhook` on a run or a cron and Aegra POSTs the finished run to that URL once it reaches a terminal status. The parameter, the payload, and the `webhooks` config block follow LangGraph Platform, so receivers and `langgraph.json` settings carry over unchanged.
 
 <Note>
-**Z360 fork:** runs send the fork's signed callback instead (`behavior.webhook_url` → `webhook_service.send_run_webhook`, compact payload for the graphs in `AEGRA_WEBHOOK_COMPACT_GRAPHS`, plus the run's `ended_at` and `final_response`). The delivery, payload and `webhooks` URL policy described on this page are dormant: run creation never sets the field they read. See [Environment variables](/reference/environment-variables) for the fork's run webhook settings.
+**Z360 fork:** runs send the fork's signed callback instead (`behavior.webhook_url` → `webhook_service.send_run_webhook`, compact payload for the graphs in `AEGRA_WEBHOOK_COMPACT_GRAPHS`, plus the run's `ended_at`, `final_response`, `triggers` and `input_messages`). The delivery, payload and `webhooks` URL policy described on this page are dormant: run creation never sets the field they read. See [Environment variables](/reference/environment-variables) for the fork's run webhook settings.
 </Note>
 
 ## Set a webhook

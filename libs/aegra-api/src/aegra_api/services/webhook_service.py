@@ -167,10 +167,35 @@ def _answer_text(message: Any) -> str:
     )
 
 
+def _is_plain(value: Any) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _event_details(metadata: Any) -> dict[str, Any]:
+    """The event's plain values and flat records (like a stage's ``{id, name}``).
+
+    Lists and anything nested deeper are left out; they stay in the thread.
+    Keeping every plain value means a new app event needs no change here.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    return {
+        key: value
+        for key, value in metadata.items()
+        if _is_plain(value) or (isinstance(value, dict) and all(_is_plain(item) for item in value.values()))
+    }
+
+
 def run_input_messages(data: Any) -> list[dict[str, Any]]:
-    """Keep only text and known event details from this run's input, never graph history."""
+    """What started the run: the human text and app events in its input, never graph history.
+
+    Each human message becomes ``{"type": "human", "content": text}`` (images,
+    attachments and other non-text blocks left out) and each ``event_triggered``
+    notice ``{"type": "tool", "content": {"event": name, "metadata": details}}``.
+    The app's own tool-call message that carries a notice is left out.
+    """
     messages = data.get("messages") if isinstance(data, dict) else None
-    result = []
+    result: list[dict[str, Any]] = []
     if not isinstance(messages, list):
         return result
     for message in messages:
@@ -185,13 +210,7 @@ def run_input_messages(data: Any) -> list[dict[str, Any]]:
                 continue
             if not isinstance(event, dict) or not isinstance(event.get("event"), str):
                 continue
-            metadata = event.get("metadata")
-            keys = ("source_thread_id", "prompt", "message_id", "conversation_id", "work_item_id", "stage_id")
-            details = {
-                key: metadata[key]
-                for key in keys
-                if isinstance(metadata, dict) and isinstance(metadata.get(key), (str, int))
-            }
+            details = _event_details(event.get("metadata"))
             result.append({"type": "tool", "content": {"event": event["event"], "metadata": details}})
     return result
 
@@ -292,7 +311,7 @@ class WebhookService:
         org_id: str | None = None,
         compact: bool = False,
         final_response: str | None = None,
-        trigger: str | None = None,
+        triggers: list[str] | None = None,
         input_messages: list[dict[str, Any]] | None = None,
     ) -> bool:
         """
@@ -316,6 +335,10 @@ class WebhookService:
                 instead of the full final state.
             final_response: What the agent answered (``run_answer()``);
                 None when the run ended without an answer.
+            triggers: What started the run (``run_triggers()``): its own
+                trigger, plus those of any runs merged into it.
+            input_messages: The human text and app events that started the
+                run (``run_input_messages()``); empty on a resume.
 
         Returns:
             bool: True if webhook was delivered successfully, False otherwise
@@ -352,7 +375,7 @@ class WebhookService:
             "values": serialized_output,
             "ended_at": ended_at,
             "final_response": final_response,
-            "trigger": trigger,
+            "triggers": triggers or [],
             "input_messages": input_messages or [],
         }
 
@@ -495,7 +518,7 @@ async def send_run_webhook(
     org_id: str | None = None,
     compact: bool = False,
     final_response: str | None = None,
-    trigger: str | None = None,
+    triggers: list[str] | None = None,
     input_messages: list[dict[str, Any]] | None = None,
 ) -> None:
     """
@@ -515,7 +538,7 @@ async def send_run_webhook(
                 org_id=org_id,
                 compact=compact,
                 final_response=final_response,
-                trigger=trigger,
+                triggers=triggers,
                 input_messages=input_messages,
             )
         )

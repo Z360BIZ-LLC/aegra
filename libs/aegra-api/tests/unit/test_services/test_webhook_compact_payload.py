@@ -332,29 +332,3 @@ class TestTheRunsAnswerAndEndTime:
 
         assert compact["final_response"] is None
         assert compact["ended_at"] is not None
-
-
-def test_run_input_only_keeps_text_and_event_details() -> None:
-    from aegra_api.services.webhook_service import run_input_messages
-
-    event = {
-        "event": "Agent Request Received",
-        "metadata": {"source_thread_id": "t", "prompt": "Review", "private": "omit"},
-    }
-    assert run_input_messages(
-        {
-            "messages": [
-                {"type": "ai", "content": "ignore"},
-                {"type": "tool", "name": "event_triggered", "content": json.dumps(event)},
-                {"type": "tool", "name": "event_triggered", "content": "broken"},
-                {"type": "human", "content": [{"type": "image", "data": "omit"}, {"type": "text", "text": "Run"}]},
-            ]
-        }
-    ) == [
-        {
-            "type": "tool",
-            "content": {"event": "Agent Request Received", "metadata": {"source_thread_id": "t", "prompt": "Review"}},
-        },
-        {"type": "human", "content": "Run"},
-    ]
-    assert run_input_messages(None) == []

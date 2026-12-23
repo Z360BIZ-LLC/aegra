@@ -31,6 +31,7 @@ from aegra_api.services.langgraph_service import (
     create_thread_config,
     get_langgraph_service,
 )
+from aegra_api.services.run_coalescing import run_triggers
 from aegra_api.services.run_limits import resolve_org_id
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
@@ -309,7 +310,7 @@ async def _send_run_webhook(
         org_id=resolve_org_id(job.execution.config, job.run_metadata),
         compact=job.identity.graph_id in settings.webhook.compact_graphs,
         final_response=final_response,
-        trigger=job.run_metadata.get("trigger"),
+        triggers=run_triggers(job.run_metadata),
         input_messages=run_input_messages(job.execution.input_data) if job.execution.command is None else [],
     )
 

@@ -121,7 +121,7 @@ async def test_finished_run_sends_one_fork_webhook_and_nothing_upstream() -> Non
         compact=True,
         # FINAL_VALUES has no timestamps, so it cannot be this run's answer.
         final_response=None,
-        trigger="user_message",
+        triggers=["user_message"],
         input_messages=[{"type": "human", "content": "hi"}],
     )
     dispatcher.submit.assert_not_called()
