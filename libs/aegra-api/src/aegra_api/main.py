@@ -51,6 +51,7 @@ from aegra_api.services.run_promoter import run_promoter
 from aegra_api.services.state_backfill import run_startup_backfill
 from aegra_api.services.thread_ttl import get_thread_ttl_config, thread_ttl_sweeper
 from aegra_api.services.webhook_delivery import webhook_dispatcher
+from aegra_api.services.webhook_outbox import webhook_outbox
 from aegra_api.services.webhook_policy import get_webhook_settings
 from aegra_api.services.webhook_service import drain_run_webhooks
 from aegra_api.settings import settings
@@ -208,6 +209,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Recover expired leases in every executor mode.
         await lease_reaper.start()
         stack.push_async_callback(lease_reaper.stop)
+
+        # Retry run webhooks the app has not taken yet; stops before the drain above.
+        if settings.webhook.AEGRA_WEBHOOK_OUTBOX_ENABLED:
+            await webhook_outbox.start()
+            stack.push_async_callback(webhook_outbox.stop)
 
         # Start cron scheduler (fires due cron jobs)
         if settings.cron.CRON_ENABLED:

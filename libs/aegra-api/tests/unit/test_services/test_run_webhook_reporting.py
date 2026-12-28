@@ -23,6 +23,7 @@ from aegra_api.services import run_executor, webhook_service
 from aegra_api.services.run_executor import _GraphResult, execute_run
 from aegra_api.services.webhook_delivery import RunOutcome, report_run
 from aegra_api.services.webhook_service import WebhookService, drain_run_webhooks, send_run_report
+from aegra_api.settings import settings
 from tests.fixtures.webhooks import finalize_and_report
 
 WEBHOOK = "https://app.example.test/webhooks/ai/deep-agent/267/1/sig"
@@ -269,8 +270,11 @@ class TestRetries:
 
 
 class TestShutdown:
+    """Webhooks retried in memory (the outbox off) at shutdown."""
+
     @pytest.fixture(autouse=True)
-    def emit(self):
+    def emit(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(settings.webhook, "AEGRA_WEBHOOK_OUTBOX_ENABLED", False)
         with patch("aegra_api.services.webhook_service.emit_metric") as mock:
             yield mock
 
@@ -323,3 +327,26 @@ class TestShutdown:
 
         assert _metric(emit, "WebhookDeliveryFailed")["failure_class"] == "shutdown"
         assert not webhook_service._inflight_webhook_tasks
+
+
+class TestOutboxUnavailable:
+    async def test_a_webhook_that_cannot_be_saved_is_retried_in_memory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A database hiccup must not lose the webhook the outbox exists to protect."""
+        monkeypatch.setattr(settings.webhook, "AEGRA_WEBHOOK_OUTBOX_ENABLED", True)
+        original = webhook_service.webhook_service
+        webhook_service.webhook_service = _service(503, 200)
+        try:
+            with (
+                patch("aegra_api.services.webhook_outbox.save", AsyncMock(side_effect=OSError("db down"))),
+                patch("aegra_api.services.webhook_service.emit_metric") as emit,
+                patch("aegra_api.services.webhook_service.RETRY_DELAYS_SECONDS", (0,)),
+            ):
+                webhook_service.send_run_webhook(
+                    webhook_url=WEBHOOK, run_id="run-1", thread_id="thread-1", status="success"
+                )
+                for task in list(webhook_service._inflight_webhook_tasks):
+                    assert await task is True
+        finally:
+            webhook_service.webhook_service = original
+
+        assert _metric(emit, "WebhookDeliverySucceeded")["attempts"] == 2

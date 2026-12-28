@@ -45,12 +45,12 @@ def test_exactly_one_head() -> None:
     assert len(heads) == 1, f"expected a single alembic head, found {len(heads)}: {named}"
 
 
-def test_run_admission_revision_is_head() -> None:
+def test_run_webhook_outbox_revision_is_head() -> None:
     down_by_rev, _ = _load_chain()
     parents = {down for down in down_by_rev.values() if down is not None}
     heads = {rev for rev in down_by_rev if rev not in parents}
 
-    assert heads == {"d4e8f2a1b6c9"}
+    assert heads == {"e7c2a9d41f53"}
 
 
 def test_exactly_one_base() -> None:

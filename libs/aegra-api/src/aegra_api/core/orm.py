@@ -308,6 +308,29 @@ class ThreadTTL(Base):
     __table_args__ = (Index("idx_thread_ttl_expires_at", "expires_at"),)
 
 
+class RunWebhookOutbox(Base):
+    """A run completion webhook not delivered yet (``services/webhook_outbox.py``)."""
+
+    __tablename__ = "run_webhook_outbox"
+
+    run_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    thread_id: Mapped[str] = mapped_column(Text, nullable=False)
+    webhook_url: Mapped[str] = mapped_column(Text, nullable=False)
+    org_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    run_status: Mapped[str] = mapped_column(Text, nullable=False)
+    # JSON text, not JSONB: JSONB rejects the \u0000 escape a run's text can carry.
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=text("now()")
+    )
+    claimed_until: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=text("now()"))
+
+    __table_args__ = (Index("idx_run_webhook_outbox_next_attempt", "next_attempt_at"),)
+
+
 # ---------------------------------------------------------------------------
 # Session factory
 # ---------------------------------------------------------------------------

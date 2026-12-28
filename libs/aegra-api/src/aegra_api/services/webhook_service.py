@@ -7,6 +7,7 @@ import logging
 import random
 import weakref
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from app_sdk.credentials import authorization_header
 from observability.cloudwatch_emf import emit_metric
 
 from aegra_api.core.serializers import GeneralSerializer
+from aegra_api.services import webhook_outbox
 from aegra_api.services.run_coalescing import run_triggers
 from aegra_api.services.run_limits import resolve_org_id
 from aegra_api.settings import settings
@@ -286,6 +288,77 @@ def compact_values(values: Any) -> dict[str, Any]:
     return compact
 
 
+def build_payload(
+    *,
+    run_id: str,
+    thread_id: str,
+    status: str,
+    output: dict[str, Any] | None,
+    error_message: str | None,
+    compact: bool,
+    final_response: str | None,
+    triggers: list[str] | None,
+    input_messages: list[dict[str, Any]] | None,
+    thread_metadata: dict[str, Any] | None,
+    ended_at: datetime | None,
+) -> dict[str, Any]:
+    """The completion webhook body the Z360 app reads (see ``WebhookService.send_webhook``)."""
+    serialized_output = None
+    if output is not None:
+        try:
+            serialized_output = serializer.serialize(output)
+            if not compact:
+                serialized_output = _promote_graph_created_at(serialized_output)
+        except Exception as e:
+            logger.warning(f"[webhook] Failed to serialize output for run_id={run_id}: {e}")
+            serialized_output = {
+                "error": "Output serialization failed",
+                "original_type": str(type(output)),
+            }
+    if compact:
+        serialized_output = compact_values(serialized_output)
+
+    # Match LangGraph webhook format
+    payload: dict[str, Any] = {
+        "run_id": run_id,
+        "thread_id": thread_id,
+        "status": status,
+        "values": serialized_output,
+        "ended_at": (ended_at or datetime.now(UTC)).isoformat(),
+        "final_response": final_response,
+        "triggers": triggers or [],
+        "input_messages": input_messages or [],
+    }
+
+    if thread_metadata is not None:
+        payload["thread_metadata"] = thread_metadata
+        if thread_metadata.get("isIncognito") or thread_metadata.get("visibility_mode") == "incognito":
+            payload["input_messages"] = []
+            payload["final_response"] = None
+
+    if error_message is not None:
+        payload["error"] = error_message
+
+    payload["webhook_sent_at"] = datetime.now(UTC).isoformat()
+    return payload
+
+
+def payload_size(payload: dict[str, Any]) -> int:
+    """The body size httpx sends (same encoding as its ``json=``), so a failure metric shows
+    whether the app refused the payload for its size."""
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryAttempt:
+    """How one POST of a webhook went."""
+
+    delivered: bool
+    retryable: bool
+    status_code: int | None = None
+    failure_class: str | None = None
+
+
 class WebhookService:
     """Service to handle webhook callbacks for run completions"""
 
@@ -352,7 +425,7 @@ class WebhookService:
         input_messages: list[dict[str, Any]] | None = None,
         thread_metadata: dict[str, Any] | None = None,
         ended_at: datetime | None = None,
-        retry_delays: Sequence[float] = RETRY_DELAYS_SECONDS,
+        retry_delays: Sequence[float] | None = None,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -380,7 +453,8 @@ class WebhookService:
             input_messages: The human text and app events that started the
                 run (``run_input_messages()``); empty on a resume.
             ended_at: When the run's terminal status was committed; now when None.
-            retry_delays: Seconds to wait before each retry. Network errors,
+            retry_delays: Seconds to wait before each retry (``RETRY_DELAYS_SECONDS``
+                when None). Network errors,
                 timeouts, 408, 429 and 5xx are retried; any other answer
                 means the app refused this payload, so it is not.
 
@@ -391,116 +465,50 @@ class WebhookService:
             return False
 
         started_at = perf_counter()
-        last_failure_class: str | None = None
-        last_status_code: int | None = None
-
-        # Serialize output to ensure JSON compatibility
-        serialized_output = None
-        ended_at_iso = (ended_at or datetime.now(UTC)).isoformat()
-        if output is not None:
-            try:
-                serialized_output = serializer.serialize(output)
-                if not compact:
-                    serialized_output = _promote_graph_created_at(serialized_output)
-            except Exception as e:
-                logger.warning(f"[webhook] Failed to serialize output for run_id={run_id}: {e}")
-                serialized_output = {
-                    "error": "Output serialization failed",
-                    "original_type": str(type(output)),
-                }
-        if compact:
-            serialized_output = compact_values(serialized_output)
-
-        # Match LangGraph webhook format
-        payload = {
-            "run_id": run_id,
-            "thread_id": thread_id,
-            "status": status,
-            "values": serialized_output,
-            "ended_at": ended_at_iso,
-            "final_response": final_response,
-            "triggers": triggers or [],
-            "input_messages": input_messages or [],
-        }
-
-        if thread_metadata is not None:
-            payload["thread_metadata"] = thread_metadata
-            if thread_metadata.get("isIncognito") or thread_metadata.get("visibility_mode") == "incognito":
-                payload["input_messages"] = []
-                payload["final_response"] = None
-
-        # Add error message if failed
-        if error_message is not None:
-            payload["error"] = error_message
-
-        # Add timestamp
-        payload["webhook_sent_at"] = datetime.now(UTC).isoformat()
-
-        # The body size httpx will send (same encoding as its ``json=``), so a
-        # failure metric shows whether the app refused the payload for its size.
-        payload_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
-
-        client = await self._get_client()
+        payload = build_payload(
+            run_id=run_id,
+            thread_id=thread_id,
+            status=status,
+            output=output,
+            error_message=error_message,
+            compact=compact,
+            final_response=final_response,
+            triggers=triggers,
+            input_messages=input_messages,
+            thread_metadata=thread_metadata,
+            ended_at=ended_at,
+        )
+        payload_bytes = payload_size(payload)
+        if retry_delays is None:
+            retry_delays = RETRY_DELAYS_SECONDS
         max_attempts = len(retry_delays) + 1
         attempt = 0
+        result = DeliveryAttempt(delivered=False, retryable=True)
 
         try:
             while True:
                 attempt += 1
-                retryable = True
-                try:
-                    logger.info(
-                        f"[webhook] Sending webhook for run_id={run_id} status={status} to {webhook_url} (attempt {attempt}/{max_attempts})"
+                result = await self.post_once(
+                    webhook_url,
+                    payload,
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    org_id=org_id,
+                    attempt_label=f"{attempt}/{max_attempts}",
+                )
+                if result.delivered:
+                    _emit_webhook_metrics(
+                        "success",
+                        started_at,
+                        run_id=run_id,
+                        thread_id=thread_id,
+                        run_status=status,
+                        attempts=attempt,
+                        payload_bytes=payload_bytes,
+                        status_code=result.status_code,
                     )
-
-                    response = await client.post(
-                        webhook_url,
-                        json=payload,
-                        headers=self._headers(run_id, thread_id, org_id),
-                    )
-
-                    if response.status_code in (200, 201, 202, 204):
-                        logger.info(
-                            f"[webhook] Successfully delivered webhook for run_id={run_id} (status_code={response.status_code})"
-                        )
-                        _emit_webhook_metrics(
-                            "success",
-                            started_at,
-                            run_id=run_id,
-                            thread_id=thread_id,
-                            run_status=status,
-                            attempts=attempt,
-                            payload_bytes=payload_bytes,
-                            status_code=response.status_code,
-                        )
-                        return True
-                    last_status_code = response.status_code
-                    last_failure_class = "non_success_status"
-                    retryable = _is_retryable_status(response.status_code)
-                    logger.warning(
-                        f"[webhook] Webhook returned non-success status for run_id={run_id}: {response.status_code}"
-                    )
-
-                except httpx.TimeoutException:
-                    last_failure_class = "timeout"
-                    logger.warning(
-                        f"[webhook] Timeout delivering webhook for run_id={run_id} (attempt {attempt}/{max_attempts})"
-                    )
-                except httpx.HTTPError as e:
-                    last_failure_class = type(e).__name__
-                    logger.warning(
-                        f"[webhook] HTTP error delivering webhook for run_id={run_id}: {e} (attempt {attempt}/{max_attempts})"
-                    )
-                except Exception as e:
-                    last_failure_class = type(e).__name__
-                    logger.error(
-                        f"[webhook] Unexpected error delivering webhook for run_id={run_id}: {e} (attempt {attempt}/{max_attempts})"
-                    )
-
-                if not retryable:
-                    logger.error(
-                        f"[webhook] Receiver refused the webhook for run_id={run_id} (status_code={last_status_code}); not retrying"
-                    )
+                    return True
+                if not result.retryable:
                     break
                 # A try that started after shutdown began was the last one.
                 if attempt >= max_attempts or _drain_event().is_set():
@@ -516,7 +524,7 @@ class WebhookService:
                 run_status=status,
                 attempts=attempt,
                 payload_bytes=payload_bytes,
-                status_code=last_status_code,
+                status_code=result.status_code,
                 failure_class="shutdown",
             )
             raise
@@ -530,10 +538,59 @@ class WebhookService:
             run_status=status,
             attempts=attempt,
             payload_bytes=payload_bytes,
-            status_code=last_status_code,
-            failure_class=last_failure_class,
+            status_code=result.status_code,
+            failure_class=result.failure_class,
         )
         return False
+
+    async def post_once(
+        self,
+        webhook_url: str,
+        payload: dict[str, Any],
+        *,
+        run_id: str,
+        thread_id: str,
+        org_id: str | None,
+        attempt_label: str,
+    ) -> DeliveryAttempt:
+        """POST *payload* once and say whether it landed, and if not, whether to try again."""
+        client = await self._get_client()
+        try:
+            logger.info(f"[webhook] Sending webhook for run_id={run_id} to {webhook_url} (attempt {attempt_label})")
+            response = await client.post(webhook_url, json=payload, headers=self._headers(run_id, thread_id, org_id))
+        except httpx.TimeoutException:
+            logger.warning(f"[webhook] Timeout delivering webhook for run_id={run_id} (attempt {attempt_label})")
+            return DeliveryAttempt(delivered=False, retryable=True, failure_class="timeout")
+        except httpx.HTTPError as e:
+            logger.warning(
+                f"[webhook] HTTP error delivering webhook for run_id={run_id}: {e} (attempt {attempt_label})"
+            )
+            return DeliveryAttempt(delivered=False, retryable=True, failure_class=type(e).__name__)
+        except Exception as e:
+            logger.error(
+                f"[webhook] Unexpected error delivering webhook for run_id={run_id}: {e} (attempt {attempt_label})"
+            )
+            return DeliveryAttempt(delivered=False, retryable=True, failure_class=type(e).__name__)
+
+        if response.status_code in (200, 201, 202, 204):
+            logger.info(
+                f"[webhook] Successfully delivered webhook for run_id={run_id} (status_code={response.status_code})"
+            )
+            return DeliveryAttempt(delivered=True, retryable=False, status_code=response.status_code)
+        retryable = _is_retryable_status(response.status_code)
+        if retryable:
+            logger.warning(f"[webhook] Webhook returned non-success status for run_id={run_id}: {response.status_code}")
+        else:
+            logger.error(
+                f"[webhook] Receiver refused the webhook for run_id={run_id} "
+                f"(status_code={response.status_code}); not retrying"
+            )
+        return DeliveryAttempt(
+            delivered=False,
+            retryable=retryable,
+            status_code=response.status_code,
+            failure_class="non_success_status",
+        )
 
 
 # Global singleton instance
@@ -600,29 +657,106 @@ def send_run_webhook(
 ) -> None:
     """Deliver a run completion webhook in the background; ignores a None URL.
 
-    Synchronous, so ``report_run`` can call it from a ``finally`` block.
+    With the outbox on (``AEGRA_WEBHOOK_OUTBOX_ENABLED``), the webhook is saved
+    to the database and tried once, and the outbox retries it from there;
+    otherwise it is retried in memory. Synchronous, so ``report_run`` can call
+    it from a ``finally`` block.
     """
-    if webhook_url:
-        task = asyncio.create_task(
-            webhook_service.send_webhook(
-                webhook_url=webhook_url,
-                run_id=run_id,
-                thread_id=thread_id,
-                status=status,
-                output=output,
-                error_message=error_message,
-                org_id=org_id,
-                compact=compact,
-                final_response=final_response,
-                triggers=triggers,
-                input_messages=input_messages,
-                thread_metadata=thread_metadata,
-                ended_at=ended_at,
-            ),
-            name=f"run-webhook-{run_id}",
+    if not webhook_url:
+        return
+    webhook = RunWebhook(
+        webhook_url=webhook_url,
+        run_id=run_id,
+        thread_id=thread_id,
+        status=status,
+        output=output,
+        error_message=error_message,
+        org_id=org_id,
+        compact=compact,
+        final_response=final_response,
+        triggers=triggers,
+        input_messages=input_messages,
+        thread_metadata=thread_metadata,
+        ended_at=ended_at,
+    )
+    if settings.webhook.AEGRA_WEBHOOK_OUTBOX_ENABLED:
+        delivery = _save_and_deliver(webhook)
+    else:
+        delivery = webhook.send_in_memory()
+    task = asyncio.create_task(delivery, name=f"run-webhook-{run_id}")
+    _inflight_webhook_tasks.add(task)
+    task.add_done_callback(_inflight_webhook_tasks.discard)
+
+
+@dataclass(frozen=True, slots=True)
+class RunWebhook:
+    """One run's completion webhook, before it is built into a payload."""
+
+    webhook_url: str
+    run_id: str
+    thread_id: str
+    status: str
+    output: dict[str, Any] | None
+    error_message: str | None
+    org_id: str | None
+    compact: bool
+    final_response: str | None
+    triggers: list[str] | None
+    input_messages: list[dict[str, Any]] | None
+    thread_metadata: dict[str, Any] | None
+    ended_at: datetime | None
+
+    def payload(self) -> dict[str, Any]:
+        return build_payload(
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            status=self.status,
+            output=self.output,
+            error_message=self.error_message,
+            compact=self.compact,
+            final_response=self.final_response,
+            triggers=self.triggers,
+            input_messages=self.input_messages,
+            thread_metadata=self.thread_metadata,
+            ended_at=self.ended_at,
         )
-        _inflight_webhook_tasks.add(task)
-        task.add_done_callback(_inflight_webhook_tasks.discard)
+
+    async def send_in_memory(self) -> bool:
+        """Deliver with the in-memory retries of ``WebhookService.send_webhook``."""
+        return await webhook_service.send_webhook(
+            webhook_url=self.webhook_url,
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            status=self.status,
+            output=self.output,
+            error_message=self.error_message,
+            org_id=self.org_id,
+            compact=self.compact,
+            final_response=self.final_response,
+            triggers=self.triggers,
+            input_messages=self.input_messages,
+            thread_metadata=self.thread_metadata,
+            ended_at=self.ended_at,
+        )
+
+
+async def _save_and_deliver(webhook: RunWebhook) -> bool:
+    """Save the webhook to the outbox, then try it once; retry in memory if it cannot be saved."""
+    try:
+        row = await webhook_outbox.save(
+            run_id=webhook.run_id,
+            thread_id=webhook.thread_id,
+            webhook_url=webhook.webhook_url,
+            org_id=webhook.org_id,
+            run_status=webhook.status,
+            payload=webhook.payload(),
+        )
+    except Exception:
+        logger.exception(f"[webhook] Could not save run_id={webhook.run_id} to the outbox; retrying in memory")
+        return await webhook.send_in_memory()
+    if row is None:
+        return False
+    return await webhook_outbox.deliver(row)
 
 
 # Webhook status for each terminal run status. ``interrupted`` is split by

@@ -648,6 +648,14 @@ class WebhookSettings(EnvBase):
     # At shutdown, after the workers drain: how long undelivered run webhooks get for
     # one last try before they are cancelled. Keep it inside the task's stop timeout.
     AEGRA_WEBHOOK_DRAIN_SECONDS: float = 15.0
+    # Keep each run webhook in the run_webhook_outbox table until it is delivered, and
+    # retry it from there for up to AEGRA_WEBHOOK_OUTBOX_MAX_AGE_HOURS, across restarts.
+    # False retries in memory for about 14 minutes instead.
+    AEGRA_WEBHOOK_OUTBOX_ENABLED: bool = True
+    AEGRA_WEBHOOK_OUTBOX_POLL_SECONDS: float = 5.0
+    AEGRA_WEBHOOK_OUTBOX_MAX_AGE_HOURS: float = 24.0
+    # Retries posted at once by each process; the app's webhook queue also takes inbound SMS.
+    AEGRA_WEBHOOK_OUTBOX_CONCURRENCY: int = 5
 
     @computed_field
     @property
