@@ -1,11 +1,15 @@
 """Webhook service for posting run completion callbacks"""
 
 import asyncio
+import contextlib
 import json
 import logging
+import random
+import weakref
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import structlog
@@ -13,10 +17,44 @@ from app_sdk.credentials import authorization_header
 from observability.cloudwatch_emf import emit_metric
 
 from aegra_api.core.serializers import GeneralSerializer
+from aegra_api.services.run_coalescing import run_triggers
+from aegra_api.services.run_limits import resolve_org_id
+from aegra_api.settings import settings
+
+if TYPE_CHECKING:
+    from aegra_api.models.run_job import RunJob
+    from aegra_api.services.webhook_delivery import RunOutcome
 
 logger = logging.getLogger(__name__)
 struct_logger = structlog.get_logger(__name__)
 serializer = GeneralSerializer()
+
+# Waits between tries, about 14 minutes in all, so an app deploy or a short outage
+# does not lose a run. Each wait gets up to a second of jitter.
+RETRY_DELAYS_SECONDS: tuple[float, ...] = (2, 5, 15, 30, 60, 120, 300, 300)
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    """Worth another try: the receiver was busy or failing, not refusing this payload."""
+    return status_code in (408, 429) or status_code >= 500
+
+
+# Set at shutdown so webhooks waiting between tries make one last try at once.
+_drain_events: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event]" = weakref.WeakKeyDictionary()
+
+
+def _drain_event() -> asyncio.Event:
+    loop = asyncio.get_running_loop()
+    event = _drain_events.get(loop)
+    if event is None:
+        event = _drain_events[loop] = asyncio.Event()
+    return event
+
+
+async def _wait_before_retry(delay: float) -> None:
+    """Sleep *delay* seconds plus jitter, or less if shutdown starts meanwhile."""
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(_drain_event().wait(), timeout=delay + random.uniform(0, 1))  # noqa: S311  # nosec B311
 
 
 def _get_additional_kwargs(message: Any) -> dict[str, Any] | None:
@@ -307,13 +345,14 @@ class WebhookService:
         status: str,
         output: dict[str, Any] | None = None,
         error_message: str | None = None,
-        max_retries: int = 3,
         org_id: str | None = None,
         compact: bool = False,
         final_response: str | None = None,
         triggers: list[str] | None = None,
         input_messages: list[dict[str, Any]] | None = None,
         thread_metadata: dict[str, Any] | None = None,
+        ended_at: datetime | None = None,
+        retry_delays: Sequence[float] = RETRY_DELAYS_SECONDS,
     ) -> bool:
         """
         Send webhook callback for run completion.
@@ -328,7 +367,6 @@ class WebhookService:
                 it stores a caller-issued cancel as ``interrupted`` too.
             output: Run output data (empty on the error and cancel paths)
             error_message: Error message (if failed)
-            max_retries: Number of retry attempts
             org_id: Organisation the run belongs to. Names the tenant in the
                 callback credential; without it the app rejects the token on
                 its org-scoped webhook routes.
@@ -341,6 +379,10 @@ class WebhookService:
             thread_metadata: Visibility fields from the stored thread.
             input_messages: The human text and app events that started the
                 run (``run_input_messages()``); empty on a resume.
+            ended_at: When the run's terminal status was committed; now when None.
+            retry_delays: Seconds to wait before each retry. Network errors,
+                timeouts, 408, 429 and 5xx are retried; any other answer
+                means the app refused this payload, so it is not.
 
         Returns:
             bool: True if webhook was delivered successfully, False otherwise
@@ -354,7 +396,7 @@ class WebhookService:
 
         # Serialize output to ensure JSON compatibility
         serialized_output = None
-        ended_at = datetime.now(UTC).isoformat()
+        ended_at_iso = (ended_at or datetime.now(UTC)).isoformat()
         if output is not None:
             try:
                 serialized_output = serializer.serialize(output)
@@ -375,7 +417,7 @@ class WebhookService:
             "thread_id": thread_id,
             "status": status,
             "values": serialized_output,
-            "ended_at": ended_at,
+            "ended_at": ended_at_iso,
             "final_response": final_response,
             "triggers": triggers or [],
             "input_messages": input_messages or [],
@@ -399,69 +441,94 @@ class WebhookService:
         payload_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
 
         client = await self._get_client()
+        max_attempts = len(retry_delays) + 1
+        attempt = 0
 
-        for attempt in range(max_retries):
-            try:
-                logger.info(
-                    f"[webhook] Sending webhook for run_id={run_id} status={status} to {webhook_url} (attempt {attempt + 1}/{max_retries})"
-                )
-
-                response = await client.post(
-                    webhook_url,
-                    json=payload,
-                    headers=self._headers(run_id, thread_id, org_id),
-                )
-
-                if response.status_code in (200, 201, 202, 204):
+        try:
+            while True:
+                attempt += 1
+                retryable = True
+                try:
                     logger.info(
-                        f"[webhook] Successfully delivered webhook for run_id={run_id} (status_code={response.status_code})"
+                        f"[webhook] Sending webhook for run_id={run_id} status={status} to {webhook_url} (attempt {attempt}/{max_attempts})"
                     )
-                    _emit_webhook_metrics(
-                        "success",
-                        started_at,
-                        run_id=run_id,
-                        thread_id=thread_id,
-                        run_status=status,
-                        attempts=attempt + 1,
-                        payload_bytes=payload_bytes,
-                        status_code=response.status_code,
+
+                    response = await client.post(
+                        webhook_url,
+                        json=payload,
+                        headers=self._headers(run_id, thread_id, org_id),
                     )
-                    return True
-                else:
+
+                    if response.status_code in (200, 201, 202, 204):
+                        logger.info(
+                            f"[webhook] Successfully delivered webhook for run_id={run_id} (status_code={response.status_code})"
+                        )
+                        _emit_webhook_metrics(
+                            "success",
+                            started_at,
+                            run_id=run_id,
+                            thread_id=thread_id,
+                            run_status=status,
+                            attempts=attempt,
+                            payload_bytes=payload_bytes,
+                            status_code=response.status_code,
+                        )
+                        return True
                     last_status_code = response.status_code
                     last_failure_class = "non_success_status"
+                    retryable = _is_retryable_status(response.status_code)
                     logger.warning(
                         f"[webhook] Webhook returned non-success status for run_id={run_id}: {response.status_code}"
                     )
 
-            except httpx.TimeoutException:
-                last_failure_class = "timeout"
-                logger.warning(
-                    f"[webhook] Timeout delivering webhook for run_id={run_id} (attempt {attempt + 1}/{max_retries})"
-                )
-            except httpx.HTTPError as e:
-                last_failure_class = type(e).__name__
-                logger.warning(
-                    f"[webhook] HTTP error delivering webhook for run_id={run_id}: {e} (attempt {attempt + 1}/{max_retries})"
-                )
-            except Exception as e:
-                last_failure_class = type(e).__name__
-                logger.error(
-                    f"[webhook] Unexpected error delivering webhook for run_id={run_id}: {e} (attempt {attempt + 1}/{max_retries})"
-                )
+                except httpx.TimeoutException:
+                    last_failure_class = "timeout"
+                    logger.warning(
+                        f"[webhook] Timeout delivering webhook for run_id={run_id} (attempt {attempt}/{max_attempts})"
+                    )
+                except httpx.HTTPError as e:
+                    last_failure_class = type(e).__name__
+                    logger.warning(
+                        f"[webhook] HTTP error delivering webhook for run_id={run_id}: {e} (attempt {attempt}/{max_attempts})"
+                    )
+                except Exception as e:
+                    last_failure_class = type(e).__name__
+                    logger.error(
+                        f"[webhook] Unexpected error delivering webhook for run_id={run_id}: {e} (attempt {attempt}/{max_attempts})"
+                    )
 
-            # Exponential backoff between retries
-            if attempt < max_retries - 1:
-                await asyncio.sleep(2**attempt)
+                if not retryable:
+                    logger.error(
+                        f"[webhook] Receiver refused the webhook for run_id={run_id} (status_code={last_status_code}); not retrying"
+                    )
+                    break
+                # A try that started after shutdown began was the last one.
+                if attempt >= max_attempts or _drain_event().is_set():
+                    break
+                await _wait_before_retry(retry_delays[attempt - 1])
+        except asyncio.CancelledError:
+            logger.error(f"[webhook] Webhook for run_id={run_id} still undelivered at shutdown")
+            _emit_webhook_metrics(
+                "failure",
+                started_at,
+                run_id=run_id,
+                thread_id=thread_id,
+                run_status=status,
+                attempts=attempt,
+                payload_bytes=payload_bytes,
+                status_code=last_status_code,
+                failure_class="shutdown",
+            )
+            raise
 
-        logger.error(f"[webhook] Failed to deliver webhook for run_id={run_id} after {max_retries} attempts")
+        logger.error(f"[webhook] Failed to deliver webhook for run_id={run_id} after {attempt} attempts")
         _emit_webhook_metrics(
             "failure",
             started_at,
             run_id=run_id,
             thread_id=thread_id,
             run_status=status,
-            attempts=max_retries,
+            attempts=attempt,
             payload_bytes=payload_bytes,
             status_code=last_status_code,
             failure_class=last_failure_class,
@@ -516,7 +583,7 @@ def _emit_webhook_metrics(
     )
 
 
-async def send_run_webhook(
+def send_run_webhook(
     webhook_url: str | None,
     run_id: str,
     thread_id: str,
@@ -529,13 +596,13 @@ async def send_run_webhook(
     triggers: list[str] | None = None,
     input_messages: list[dict[str, Any]] | None = None,
     thread_metadata: dict[str, Any] | None = None,
+    ended_at: datetime | None = None,
 ) -> None:
-    """
-    Convenience function to send run completion webhook.
-    Safe to call with None webhook_url (will be ignored).
+    """Deliver a run completion webhook in the background; ignores a None URL.
+
+    Synchronous, so ``report_run`` can call it from a ``finally`` block.
     """
     if webhook_url:
-        # Fire and forget - don't block on webhook delivery.
         task = asyncio.create_task(
             webhook_service.send_webhook(
                 webhook_url=webhook_url,
@@ -550,7 +617,72 @@ async def send_run_webhook(
                 triggers=triggers,
                 input_messages=input_messages,
                 thread_metadata=thread_metadata,
-            )
+                ended_at=ended_at,
+            ),
+            name=f"run-webhook-{run_id}",
         )
         _inflight_webhook_tasks.add(task)
         task.add_done_callback(_inflight_webhook_tasks.discard)
+
+
+# Webhook status for each terminal run status. ``interrupted`` is split by
+# ``RunOutcome.cancelled``: the run status column stores a cancel as
+# ``interrupted`` too, and the app treats an interrupt as "waiting on you".
+_WEBHOOK_STATUS_BY_RUN_STATUS = {"success": "success", "error": "error", "timeout": "error"}
+
+# Only a run that finished or paused for input reports its state and answer;
+# errors and cancels send ``values: {}``, as they always have.
+_STATUSES_WITH_STATE = ("success", "interrupted")
+
+
+def _webhook_status(outcome: "RunOutcome", run_id: str) -> str:
+    if outcome.status == "interrupted":
+        return "cancelled" if outcome.cancelled else "interrupted"
+    status = _WEBHOOK_STATUS_BY_RUN_STATUS.get(outcome.status)
+    if status is None:
+        struct_logger.warning("webhook.unexpected_run_status", run_id=run_id, run_status=outcome.status)
+        return "error"
+    return status
+
+
+def send_run_report(job: "RunJob", outcome: "RunOutcome") -> None:
+    """Send the completion webhook of a run that has just ended, in the Z360 app's format.
+
+    Called through ``webhook_delivery.report_run``, once per run, by whichever
+    path committed its terminal status: the executor, a cancel, a thread
+    delete or the lease reaper.
+    """
+    run_id = job.identity.run_id
+    status = _webhook_status(outcome, run_id)
+    with_state = status in _STATUSES_WITH_STATE
+    send_run_webhook(
+        webhook_url=job.behavior.webhook_url,
+        run_id=run_id,
+        thread_id=job.identity.thread_id,
+        status=status,
+        output=(outcome.values or {}) if with_state else {},
+        error_message=outcome.error.get("message") if outcome.error else None,
+        # Same resolution the run-limits gate uses, so the callback names the
+        # tenant the run was actually counted against.
+        org_id=resolve_org_id(job.execution.config, job.run_metadata),
+        compact=job.identity.graph_id in settings.webhook.compact_graphs,
+        final_response=outcome.final_response if with_state else None,
+        triggers=run_triggers(job.run_metadata),
+        input_messages=run_input_messages(job.execution.input_data) if job.execution.command is None else [],
+        thread_metadata=job.thread_metadata,
+        ended_at=outcome.run_ended_at,
+    )
+
+
+async def drain_run_webhooks(timeout: float | None = None) -> None:
+    """At shutdown, give each undelivered webhook one last try at once, then cancel what is left."""
+    timeout = settings.webhook.AEGRA_WEBHOOK_DRAIN_SECONDS if timeout is None else timeout
+    _drain_event().set()
+    pending = set(_inflight_webhook_tasks)
+    if pending:
+        logger.info(f"[webhook] Waiting up to {timeout}s for {len(pending)} webhooks at shutdown")
+        _done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in still_pending:
+            task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+    await webhook_service.close()

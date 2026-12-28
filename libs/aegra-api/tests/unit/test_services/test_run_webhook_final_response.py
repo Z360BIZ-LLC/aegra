@@ -10,12 +10,13 @@ without commentary, reasoning, tool calls or earlier turns.
 import json
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.services.run_coalescing import merged_execution_params
 from aegra_api.services.run_executor import _GraphResult, execute_run
+from tests.fixtures.webhooks import finalize_and_report
 
 LONG_AGO = "2026-01-01T00:00:00+00:00"
 
@@ -88,18 +89,18 @@ async def run_and_send(
     with (
         patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
         patch("aegra_api.services.run_executor._stream_graph", stream),
-        patch("aegra_api.services.run_executor.finalize_run", AsyncMock(return_value=True)),
+        patch("aegra_api.services.run_executor.finalize_run", AsyncMock(side_effect=finalize_and_report)),
         patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
         patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
         patch("aegra_api.services.run_executor.streaming_service") as streaming,
         patch("aegra_api.services.run_executor.flush_otel_spans"),
-        patch("aegra_api.services.run_executor.send_run_webhook", new_callable=AsyncMock) as send,
+        patch("aegra_api.services.webhook_service.send_run_webhook", new_callable=MagicMock) as send,
     ):
         streaming.cleanup_run = AsyncMock()
         streaming.signal_run_error = AsyncMock()
         await execute_run(job or _job())
-    send.assert_awaited_once()
-    return send.await_args.kwargs
+    send.assert_called_once()
+    return send.call_args.kwargs
 
 
 class TestTheAnswerIsSent:

@@ -33,6 +33,7 @@ from aegra_api.services.webhook_policy import (
     webhook_port,
     webhooks_enabled,
 )
+from aegra_api.services.webhook_service import send_run_report
 
 logger = structlog.getLogger(__name__)
 
@@ -66,6 +67,10 @@ class RunOutcome:
     error: dict[str, str] | None = None
     run_started_at: datetime | None = None
     run_ended_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # Fork additions for the Z360 webhook (``webhook_service.send_run_report``): what the agent
+    # answered, and whether an ``interrupted`` run was cancelled rather than paused by the graph.
+    final_response: str | None = None
+    cancelled: bool = False
 
 
 class WebhookResponseError(Exception):
@@ -283,7 +288,7 @@ def job_for_webhook(
     if not params:
         return None
     behavior = params.get("behavior")
-    if not isinstance(behavior, dict) or not behavior.get("webhook"):
+    if not isinstance(behavior, dict) or not (behavior.get("webhook") or behavior.get("webhook_url")):
         return None
     try:
         return RunJob.from_execution_params(
@@ -296,6 +301,13 @@ def job_for_webhook(
 
 def notify_run_finished(job: RunJob, outcome: RunOutcome) -> None:
     """Queue the run's webhook when it has one. Synchronous and never raises, so it is safe in ``finally``."""
+    if job.behavior.webhook_url:
+        # The fork's webhook, which the Z360 app reads; upstream's below stays dormant.
+        try:
+            send_run_report(job, outcome)
+        except Exception:
+            logger.exception("Could not schedule run webhook", run_id=job.identity.run_id)
+        return
     if not job.behavior.webhook:
         return
     if not webhooks_enabled():
@@ -335,11 +347,15 @@ def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str) -> None:
         notify_run_finished(job, outcome)
 
 
-def finish_executing(job: RunJob, *, values: Any, run_started_at: datetime | None) -> None:
+def finish_executing(
+    job: RunJob, *, values: Any, run_started_at: datetime | None, final_response: str | None = None
+) -> None:
     """Take the run out of ``executing_runs`` and send the report kept for its executor, if any."""
     run_id = job.identity.run_id
     # No await between the two, so report_run either kept the report here or sends it itself.
     executing_runs.discard(run_id)
     outcome = _reports_for_executor.pop(run_id, None)
     if outcome is not None:
-        notify_run_finished(job, replace(outcome, values=values, run_started_at=run_started_at))
+        notify_run_finished(
+            job, replace(outcome, values=values, run_started_at=run_started_at, final_response=final_response)
+        )

@@ -31,13 +31,11 @@ from aegra_api.services.langgraph_service import (
     create_thread_config,
     get_langgraph_service,
 )
-from aegra_api.services.run_coalescing import run_triggers
-from aegra_api.services.run_limits import resolve_org_id
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.webhook_delivery import finish_executing
-from aegra_api.services.webhook_service import run_answer, run_input_messages, send_run_webhook
+from aegra_api.services.webhook_service import run_answer
 from aegra_api.settings import settings
 from aegra_api.utils.run_utils import map_command_to_langgraph
 
@@ -73,9 +71,12 @@ async def execute_run(job: RunJob) -> None:
     # below. If start_run itself raises, RunDurationMs ends up ~0 — accurate,
     # since the graph never started.
     started_at = perf_counter()
-    # Upstream's webhook bookkeeping; dormant here because behavior.webhook is never set.
     result = _GraphResult()
     run_started_at: datetime | None = None
+    # The run's answer for its completion webhook. ``finalize_run`` reports the run once
+    # its status commits, and ``finish_executing`` sends that report with this and the
+    # values streamed so far.
+    final_response: str | None = None
     executing_runs.add(run_id)
 
     try:
@@ -89,6 +90,7 @@ async def execute_run(job: RunJob) -> None:
         _emit_run_started_metric(job)
 
         final_output = await _stream_graph(job, result)
+        final_response = run_answer(_final_state(final_output), run_started_at)
 
         if final_output.has_interrupt:
             finalized = await finalize_run(
@@ -104,12 +106,6 @@ async def execute_run(job: RunJob) -> None:
                 webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "interrupted", started_at)
-            await _send_run_webhook(
-                job,
-                "interrupted",
-                final_output.data,
-                final_response=run_answer(_final_state(final_output), run_started_at),
-            )
         else:
             finalized = await finalize_run(
                 run_id,
@@ -124,12 +120,6 @@ async def execute_run(job: RunJob) -> None:
                 webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "success", started_at)
-            await _send_run_webhook(
-                job,
-                "success",
-                final_output.data,
-                final_response=run_answer(_final_state(final_output), run_started_at),
-            )
 
     except asyncio.CancelledError:
         if run_id in _lease_loss_cancellations:
@@ -153,7 +143,6 @@ async def execute_run(job: RunJob) -> None:
                 webhook_job=job,
             )
             _emit_run_terminal_metrics(job, "error", started_at, terminal_reason="timeout")
-            await _send_run_webhook(job, "error", {}, error_message=_TIMEOUT_ERROR)
             if finalized:
                 await _best_effort_signal(
                     streaming_service.signal_run_error,
@@ -169,9 +158,9 @@ async def execute_run(job: RunJob) -> None:
                 status="interrupted",
                 thread_status="idle",
                 webhook_job=job,
+                cancelled=True,
             )
             _emit_run_terminal_metrics(job, "interrupted", started_at, terminal_reason="cancelled")
-            await _send_run_webhook(job, "cancelled", {})
             if finalized:
                 await _best_effort_signal(streaming_service.signal_run_cancelled, run_id)
         raise
@@ -189,7 +178,6 @@ async def execute_run(job: RunJob) -> None:
             webhook_job=job,
         )
         _emit_run_terminal_metrics(job, "error", started_at, error_class=type(exc).__name__)
-        await _send_run_webhook(job, "error", {}, error_message=str(exc))
         if finalized:
             await _best_effort_signal(streaming_service.signal_run_error, run_id, safe_message, type(exc).__name__)
     else:
@@ -201,7 +189,7 @@ async def execute_run(job: RunJob) -> None:
         _shutdown_cancellations.discard(run_id)
         _timeout_cancellations.discard(run_id)
         active_runs.pop(run_id, None)
-        finish_executing(job, values=result.state, run_started_at=run_started_at)
+        finish_executing(job, values=result.data or None, run_started_at=run_started_at, final_response=final_response)
         if not resumes_elsewhere:
             await streaming_service.cleanup_run(run_id)
             await _signal_run_done(run_id)
@@ -288,32 +276,6 @@ async def _best_effort_signal(fn: Any, *args: Any) -> None:
         await fn(*args)
     except Exception:
         logger.warning("Signal failed (best-effort, DB status already committed)", fn=fn.__name__)
-
-
-async def _send_run_webhook(
-    job: RunJob,
-    status: str,
-    output: dict[str, Any],
-    error_message: str | None = None,
-    final_response: str | None = None,
-) -> None:
-    """Send a completion webhook when the caller supplied a webhook URL."""
-    await send_run_webhook(
-        webhook_url=job.behavior.webhook_url,
-        run_id=job.identity.run_id,
-        thread_id=job.identity.thread_id,
-        status=status,
-        output=output,
-        error_message=error_message,
-        # Same resolution the run-limits gate uses, so the callback names the
-        # tenant the run was actually counted against.
-        org_id=resolve_org_id(job.execution.config, job.run_metadata),
-        compact=job.identity.graph_id in settings.webhook.compact_graphs,
-        final_response=final_response,
-        thread_metadata=job.thread_metadata,
-        triggers=run_triggers(job.run_metadata),
-        input_messages=run_input_messages(job.execution.input_data) if job.execution.command is None else [],
-    )
 
 
 class _GraphResult:
