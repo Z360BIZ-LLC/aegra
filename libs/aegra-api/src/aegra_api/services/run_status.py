@@ -152,7 +152,7 @@ async def interrupt_unowned_run(
     await set_thread_status_if_no_active_runs(session, [thread_id], "idle", user_id=user_id)
     await session.commit()
     run_queue_signal.notify()
-    report_run(webhook_job, RunOutcome(status="interrupted"), run_id=run_id)
+    report_run(webhook_job, RunOutcome(status="interrupted", cancelled=True), run_id=run_id)
     logger.info("Interrupted unowned run", run_id=run_id, thread_id=thread_id)
     return True
 
@@ -171,6 +171,7 @@ async def finalize_run(
     materialized_values: dict[str, Any] | None = None,
     materialized_interrupts: dict[str, Any] | None = None,
     error_type: str = "Error",
+    cancelled: bool = False,
 ) -> bool:
     """Conditionally update run and thread status in one transaction, then report the run.
 
@@ -241,7 +242,8 @@ async def finalize_run(
         )
         await session.commit()
         webhook_error = {"error": error_type, "message": error} if error is not None else None
-        report_run(webhook_job, RunOutcome(status=validated_run, error=webhook_error), run_id=run_id)
+        outcome = RunOutcome(status=validated_run, error=webhook_error, cancelled=cancelled)
+        report_run(webhook_job, outcome, run_id=run_id)
 
     run_queue_signal.notify()
     logger.info("Finalized run", run_id=run_id, status=validated_run, thread_status=validated_thread)
@@ -260,6 +262,7 @@ async def interrupt_run_before_delete(run: RunORM) -> None:
         status="interrupted",
         thread_status="idle",
         webhook_job=job_for_run(run),
+        cancelled=True,
     )
 
 

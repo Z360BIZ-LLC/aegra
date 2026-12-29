@@ -79,6 +79,7 @@ async def _cleanup_cancelled_execution(run_id: str, execution_task: asyncio.Task
             status="interrupted",
             thread_status="idle",
             webhook_job=await _load_webhook_job(run_id),
+            cancelled=True,
         )
     except Exception:
         logger.exception("Failed to persist explicit run cancellation", run_id=run_id)

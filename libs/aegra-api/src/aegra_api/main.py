@@ -52,6 +52,7 @@ from aegra_api.services.state_backfill import run_startup_backfill
 from aegra_api.services.thread_ttl import get_thread_ttl_config, thread_ttl_sweeper
 from aegra_api.services.webhook_delivery import webhook_dispatcher
 from aegra_api.services.webhook_policy import get_webhook_settings
+from aegra_api.services.webhook_service import drain_run_webhooks
 from aegra_api.settings import settings
 from aegra_api.utils.setup_logging import setup_logging
 
@@ -198,6 +199,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         # Registered before the executor so it drains after it: runs finalized while draining queue webhooks.
         stack.push_async_callback(webhook_dispatcher.stop)
+        stack.push_async_callback(drain_run_webhooks)
 
         # Start executor (spawns worker coroutines when Redis is enabled)
         await executor.start()

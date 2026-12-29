@@ -28,11 +28,15 @@ from aegra_api.services.run_executor import (
     execute_run,
 )
 from aegra_api.services.webhook_delivery import RunOutcome, report_run
+from tests.fixtures.webhooks import finalize_and_report
 
 
 async def _empty_async_gen():  # type: ignore[no-untyped-def]
     return
     yield  # noqa: RET504 — makes this an async generator
+
+
+_WEBHOOK = "https://app.example.test/webhooks/ai/deep-agent/1/2/sig"
 
 
 def _make_job(run_id: str = "run-1") -> RunJob:
@@ -983,14 +987,14 @@ class TestRunOutputRecord:
     @staticmethod
     async def _execute(
         stream: Callable[[RunJob, _GraphResult], Awaitable[_GraphResult]],
-    ) -> tuple[dict[str, Any], AsyncMock]:
+    ) -> tuple[dict[str, Any], MagicMock]:
         """Run execute_run and return finalize's kwargs and the webhook sender."""
-        finalize = AsyncMock(return_value=True)
+        finalize = AsyncMock(side_effect=finalize_and_report)
         with (
             patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
             patch("aegra_api.services.run_executor._stream_graph", stream),
             patch("aegra_api.services.run_executor.finalize_run", finalize),
-            patch("aegra_api.services.run_executor.send_run_webhook", new_callable=AsyncMock) as send_webhook,
+            patch("aegra_api.services.webhook_service.send_run_webhook", new_callable=MagicMock) as send_webhook,
             patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
@@ -1000,7 +1004,7 @@ class TestRunOutputRecord:
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.signal_run_cancelled = AsyncMock()
             with contextlib.suppress(asyncio.CancelledError):
-                await execute_run(_make_job())
+                await execute_run(_make_job().model_copy(update={"behavior": RunBehavior(webhook_url=_WEBHOOK)}))
         finalize.assert_awaited_once()
         return finalize.await_args.kwargs, send_webhook
 
@@ -1011,7 +1015,7 @@ class TestRunOutputRecord:
 
         assert kwargs["status"] == "success"
         assert kwargs["output"] == {"messages": [_ANSWER]}
-        assert send_webhook.await_args.kwargs["output"] == state
+        assert send_webhook.call_args.kwargs["output"] == state
 
     async def test_interrupt_takes_the_final_message_from_the_state_not_the_interrupt_notice(self) -> None:
         notice = {"__interrupt__": [{"value": "approve?", "id": "int-1"}]}

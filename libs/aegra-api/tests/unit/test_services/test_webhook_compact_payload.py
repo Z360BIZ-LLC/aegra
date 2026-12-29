@@ -24,8 +24,8 @@ from langgraph.types import Interrupt
 
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
-from aegra_api.services.run_executor import _send_run_webhook
-from aegra_api.services.webhook_service import WebhookService
+from aegra_api.services.webhook_delivery import RunOutcome
+from aegra_api.services.webhook_service import WebhookService, send_run_report
 from aegra_api.settings import settings
 
 # Field paths the app reads (Z360 main, confirmed by the app team Dec 4 2026).
@@ -258,14 +258,13 @@ class TestPayloadSizeMetric:
         assert succeeded.kwargs["properties"]["payload_bytes"] == body_bytes(posted)
 
     async def test_a_413_failure_reports_the_status_and_body_size(self) -> None:
-        """413s stay retried; the failure metric is how we tell size was the cause."""
+        """A 413 is the app refusing this payload, so it is not retried; the metric says why."""
         service = WebhookService()
         service.client = MagicMock()
         service.client.post = AsyncMock(return_value=MagicMock(status_code=413))
 
         with (
             patch("aegra_api.services.webhook_service.emit_metric") as emit,
-            patch("aegra_api.services.webhook_service.asyncio.sleep", new_callable=AsyncMock),
         ):
             delivered = await service.send_webhook(
                 webhook_url="https://app.example.test/hook",
@@ -276,7 +275,7 @@ class TestPayloadSizeMetric:
             )
 
         assert delivered is False
-        assert service.client.post.await_count == 3
+        assert service.client.post.await_count == 1
         failed = next(c for c in emit.call_args_list if c.args[0] == "WebhookDeliveryFailed")
         assert failed.kwargs["properties"]["status_code"] == 413
         assert failed.kwargs["properties"]["payload_bytes"] == body_bytes(service.client.post.await_args.kwargs["json"])
@@ -294,25 +293,25 @@ def _job(graph_id: str) -> RunJob:
 class TestWhichRunsAreCompacted:
     @pytest.fixture
     def sent(self):
-        with patch("aegra_api.services.run_executor.send_run_webhook", new_callable=AsyncMock) as mock:
+        with patch("aegra_api.services.webhook_service.send_run_webhook", new_callable=MagicMock) as mock:
             yield mock
 
-    async def test_deep_agent_runs_send_the_compact_payload(self, sent: AsyncMock) -> None:
-        await _send_run_webhook(_job("deep_agent"), "success", {})
+    async def test_deep_agent_runs_send_the_compact_payload(self, sent: MagicMock) -> None:
+        send_run_report(_job("deep_agent"), RunOutcome(status="success"))
 
-        assert sent.await_args.kwargs["compact"] is True
+        assert sent.call_args.kwargs["compact"] is True
 
-    async def test_other_graphs_send_the_full_state(self, sent: AsyncMock) -> None:
-        await _send_run_webhook(_job("sales_agent"), "success", {})
+    async def test_other_graphs_send_the_full_state(self, sent: MagicMock) -> None:
+        send_run_report(_job("sales_agent"), RunOutcome(status="success"))
 
-        assert sent.await_args.kwargs["compact"] is False
+        assert sent.call_args.kwargs["compact"] is False
 
-    async def test_an_empty_setting_turns_compaction_off(self, sent: AsyncMock, monkeypatch) -> None:
+    async def test_an_empty_setting_turns_compaction_off(self, sent: MagicMock, monkeypatch) -> None:
         monkeypatch.setattr(settings.webhook, "AEGRA_WEBHOOK_COMPACT_GRAPHS", "")
 
-        await _send_run_webhook(_job("deep_agent"), "success", {})
+        send_run_report(_job("deep_agent"), RunOutcome(status="success"))
 
-        assert sent.await_args.kwargs["compact"] is False
+        assert sent.call_args.kwargs["compact"] is False
 
 
 class TestTheRunsAnswerAndEndTime:

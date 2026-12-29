@@ -645,6 +645,9 @@ class WebhookSettings(EnvBase):
     """
 
     AEGRA_WEBHOOK_COMPACT_GRAPHS: str = "deep_agent"
+    # At shutdown, after the workers drain: how long undelivered run webhooks get for
+    # one last try before they are cancelled. Keep it inside the task's stop timeout.
+    AEGRA_WEBHOOK_DRAIN_SECONDS: float = 15.0
 
     @computed_field
     @property
